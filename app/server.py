@@ -36,7 +36,7 @@ from .boards import Account, Board
 from .config import ROOT, Settings
 from .envfile import set_values
 from .feeds import make_feed
-from . import market, positioning
+from . import market, positioning, stocks
 from .feeds.chains import ChainUnavailable
 from .market_time import CLOSE, HOLIDAY_YEARS, HOLIDAYS, IST, at, is_trading_day, market_status, next_trading_day
 from .upstox_login import LoginError, exchange_code, login_url, revoke, token_expiry
@@ -395,6 +395,49 @@ def create_app(settings: Settings | None = None, feed=None, upstox_check=check_u
         out.update(sector=sector or None, simulated=store.s.mode == "demo",
                    status=market_status(board.feed.now()), asof=int(board.feed.now().timestamp()))
         return out
+
+    # ------------------------------------------------------------ stocks pages
+
+    def _option_meta(board):
+        try:
+            return board.chains.meta()
+        except ChainUnavailable:
+            return None
+
+    def _stamp(board) -> dict:
+        now = board.feed.now()
+        return {"simulated": board.settings.mode == "demo", "status": market_status(now),
+                "asof": int(now.timestamp()), "mode": board.settings.mode}
+
+    @app.get("/api/stocks/strength")
+    def stocks_strength(request: Request):
+        board = board_for(request)
+        return {**stocks.strength(board.store, _option_meta(board)), **_stamp(board)}
+
+    @app.get("/api/screens/{name}")
+    def stocks_screen(request: Request, name: str):
+        board = board_for(request)
+        try:
+            out = stocks.screen(board.store, name.strip().lower(), _option_meta(board))
+        except KeyError:
+            raise HTTPException(404, f"No screen called {name}") from None
+        return {**out, **_stamp(board)}
+
+    @app.get("/api/stock/{symbol}/sheet")
+    def stock_sheet(request: Request, symbol: str):
+        board, sym = board_for(request), _symbol(symbol)
+        out = stocks.sheet(board.store, sym, _option_meta(board))
+        if out is None:
+            raise HTTPException(404, f"{sym} isn't in the F&O list")
+        return {**out, **_stamp(board)}
+
+    @app.get("/api/stock/{symbol}/depth")
+    def stock_depth(request: Request, symbol: str):
+        board, sym = board_for(request), _symbol(symbol)
+        out = stocks.depth(board.store, sym)
+        if out is None:
+            raise HTTPException(404, f"{sym} isn't in the F&O list")
+        return {**out, **_stamp(board)}
 
     @app.get("/api/stream")
     async def stream(request: Request):

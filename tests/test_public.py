@@ -285,3 +285,22 @@ def test_strike_oi_and_futures_pages_stay_per_person(tmp_path):
             assert "tok-asha" not in body and "AB1234" not in body
         boards = [acct.board for acct in site.app.state.accounts.values()]
         assert len({id(bd.strikes) for bd in boards}) == 2
+
+
+def test_stocks_pages_stay_per_person(tmp_path):
+    site = Site(tmp_path)
+    with site.client() as asha, site.client() as visitor:
+        login(asha, "code-asha")
+        sa, sv = asha.get("/api/stocks/strength").json(), visitor.get("/api/stocks/strength").json()
+        assert sa["simulated"] is False and sa["rows"] == []           # Asha's stub stock has no prices yet
+        assert sv["simulated"] is True and len(sv["rows"]) > 200
+        qa = asha.get("/api/screens/quiet").json()
+        assert qa["simulated"] is False and qa["rows"] == []
+        assert asha.get("/api/stock/RELIANCE/sheet").status_code == 404   # not on Asha's board
+        assert asha.get("/api/stock/RELIANCE/depth").status_code == 404
+        assert visitor.get("/api/stock/RELIANCE/sheet").json()["simulated"] is True
+        assert visitor.get("/api/stock/ASHA/sheet").status_code == 404     # nor Asha's on the demo
+        for path in ("/api/stocks/strength", "/api/screens/basis", "/api/stock/ASHA/sheet", "/api/stock/ASHA/depth"):
+            r = asha.get(path)
+            assert r.status_code == 200, path
+            assert "tok-asha" not in r.text and "AB1234" not in r.text and "a@example.com" not in r.text

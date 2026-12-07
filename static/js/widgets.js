@@ -18,6 +18,13 @@
   const dayFmt = new Intl.DateTimeFormat('en-IN', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata' });
   W.day = (iso) => dayFmt.format(new Date(iso + 'T12:00:00+05:30'));
   W.dayOfEpoch = (t) => dayFmt.format(new Date(t * 1000));
+  const dmFmt = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata' });
+  W.dm = (t) => dmFmt.format(new Date(t * 1000));
+  /** A price kept short: whole rupees from ₹1,000 up, paise below. */
+  W.px = (v) => v == null ? '–' : Math.abs(v) >= 1000 ? Math.round(v).toLocaleString('en-IN')
+    : v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  /** A price axis label: whole rupees from ₹1,000 up, otherwise no trailing zeros. */
+  W.axisPx = (v) => Math.abs(v) >= 1000 ? Math.round(v).toLocaleString('en-IN') : String(+v.toFixed(2));
   W.daysUntil = (iso, todayIso) => Math.round((Date.parse(iso + 'T00:00:00Z') - Date.parse(todayIso + 'T00:00:00Z')) / 86400000);
 
   /**
@@ -169,20 +176,37 @@
     const padRight = mini ? 4 : (hasR ? Math.max(34, textW(tr, fmtR)) : 10);
     const t0 = spec.t0 || (series[0] ? series[0].pts[0][0] : 0);
     const iw = w - padLeft - padRight, ih = h - padT - padB;
-    const x = (t) => padLeft + Math.max(0, Math.min(1, (t - t0) / SESSION)) * iw;
+    // spec.dates (daily charts): one evenly spaced slot per session time in the list, so
+    // weekends and holidays leave no gaps. Otherwise the x-axis is one session, 09:15-15:30.
+    const cats = spec.dates && spec.dates.length ? spec.dates : null;
+    const slot = cats ? new Map(cats.map((t, i) => [t, i])) : null;
+    const span = cats ? Math.max(1, cats.length - 1) : SESSION;
+    const frac = (t) => cats ? (slot.has(t) ? slot.get(t) : 0) / span : (t - t0) / SESSION;
+    const x = (t) => padLeft + Math.max(0, Math.min(1, frac(t))) * iw;
+    const tLabel = (t) => cats ? W.dayOfEpoch(t) : W.hhmm(t);
     const yOf = (r) => (v) => padT + (1 - (v - r[0]) / (r[1] - r[0])) * ih;
     const yl = rl ? yOf(rl) : null, yr = rr ? yOf(rr) : null;
     let g = '';
     if (!mini) {
       tl.forEach((v) => { const yy = yl(v).toFixed(1); g += `<line class="gl" x1="${padLeft}" x2="${w - padRight}" y1="${yy}" y2="${yy}"/><text class="ax" x="${padLeft - 6}" y="${yy}" dy="3.5" text-anchor="end">${label(fmtL, v)}</text>`; });
       tr.forEach((v) => { const yy = yr(v).toFixed(1); g += `<text class="ax r" x="${w - padRight + 6}" y="${yy}" dy="3.5">${label(fmtR, v)}</text>`; });
-      const hours = iw < 420 ? [0, 105, 225, 345] : [0, 45, 105, 165, 225, 285, 345];   // 09:15, then on the hour
-      hours.forEach((m) => {
-        const xx = x(t0 + m * 60);
-        if (m > 0) g += `<line class="gv" x1="${xx.toFixed(1)}" x2="${xx.toFixed(1)}" y1="${padT}" y2="${padT + ih}"/>`;
-        g += `<text class="ax" x="${xx.toFixed(1)}" y="${h - 6}" text-anchor="${m === 0 ? 'start' : 'middle'}">${W.hhmm(t0 + m * 60)}</text>`;
-      });
-      g += `<line class="gv" x1="${(padLeft + iw).toFixed(1)}" x2="${(padLeft + iw).toFixed(1)}" y1="${padT}" y2="${padT + ih}"/>`;   // 15:30 close
+      if (cats) {
+        const n = Math.min(cats.length, iw < 420 ? 3 : 5);
+        for (let k = 0; k < n; k++) {
+          const i = Math.round(k * (cats.length - 1) / Math.max(1, n - 1));
+          const xx = x(cats[i]);
+          if (k > 0 && k < n - 1) g += `<line class="gv" x1="${xx.toFixed(1)}" x2="${xx.toFixed(1)}" y1="${padT}" y2="${padT + ih}"/>`;
+          g += `<text class="ax" x="${xx.toFixed(1)}" y="${h - 6}" text-anchor="${k === 0 ? 'start' : k === n - 1 ? 'end' : 'middle'}">${W.dm(cats[i])}</text>`;
+        }
+      } else {
+        const hours = iw < 420 ? [0, 105, 225, 345] : [0, 45, 105, 165, 225, 285, 345];   // 09:15, then on the hour
+        hours.forEach((m) => {
+          const xx = x(t0 + m * 60);
+          if (m > 0) g += `<line class="gv" x1="${xx.toFixed(1)}" x2="${xx.toFixed(1)}" y1="${padT}" y2="${padT + ih}"/>`;
+          g += `<text class="ax" x="${xx.toFixed(1)}" y="${h - 6}" text-anchor="${m === 0 ? 'start' : 'middle'}">${W.hhmm(t0 + m * 60)}</text>`;
+        });
+        g += `<line class="gv" x1="${(padLeft + iw).toFixed(1)}" x2="${(padLeft + iw).toFixed(1)}" y1="${padT}" y2="${padT + ih}"/>`;   // 15:30 close
+      }
     }
     (spec.marks || []).forEach((m) => {
       const yf = (m.axis === 'r' ? yr : yl);
@@ -201,7 +225,7 @@
       `<line class="xh" x1="0" x2="0" y1="${padT}" y2="${padT + ih}" visibility="hidden"/></svg>` +
       (series.length ? '' : `<div class="lc-empty">${spec.empty || 'No data yet'}</div>`) +
       (mini ? '' : '<div class="lc-read" hidden></div>');
-    el._lc = { spec, series, x, t0, iw, padLeft, w };
+    el._lc = { spec, series, x, t0, iw, padLeft, w, cats, span, tLabel };
     if (!el._lcBound && !mini) {
       el._lcBound = true;
       el.addEventListener('mousemove', (e) => {
@@ -209,7 +233,8 @@
         if (!c || !c.series.length) return;
         const box = el.getBoundingClientRect();
         const px = e.clientX - box.left;
-        const t = c.t0 + Math.max(0, Math.min(1, (px - c.padLeft) / c.iw)) * SESSION;
+        const f = Math.max(0, Math.min(1, (px - c.padLeft) / c.iw));
+        const t = c.cats ? c.cats[Math.round(f * c.span)] : c.t0 + f * SESSION;
         const near = (pts) => {
           let best = null;
           for (const p of pts) { if (p[0] <= t + 150) best = p; else break; }
@@ -221,7 +246,7 @@
         xh.setAttribute('x1', xx); xh.setAttribute('x2', xx); xh.setAttribute('visibility', 'visible');
         const rd = el.querySelector('.lc-read');
         const extra = c.spec.readout ? c.spec.readout(at[0]) : '';
-        rd.innerHTML = `<b>${W.hhmm(at[0])}</b>` + c.series.map((s) => {
+        rd.innerHTML = `<b>${c.tLabel(at[0])}</b>` + c.series.map((s) => {
           const p = near(s.pts);
           const f = s.fmt || (s.axis === 'r' ? fmtRf(c.spec) : fmtLf(c.spec));
           return `<span><i class="sw ${s.cls || ''}${s.dash ? ' dash' : ''}"></i>${s.name} <b>${p && p[1] != null ? f(p[1]) : '–'}</b></span>`;
@@ -238,6 +263,43 @@
   };
   const fmtLf = (spec) => spec.fmtL || W.compact;
   const fmtRf = (spec) => spec.fmtR || W.compact;
+
+  /**
+   * A stock search box: suggests F&O symbols (fetched once) and calls onPick(SYMBOL) on Enter
+   * or when a suggestion is chosen.
+   */
+  let symbolList = null;
+  W.symbolBox = function (input, onPick) {
+    let dl = document.getElementById('zs-syms');
+    if (!dl) {
+      dl = document.createElement('datalist');
+      dl.id = 'zs-syms';
+      document.body.appendChild(dl);
+    }
+    input.setAttribute('list', 'zs-syms');
+    if (!symbolList) {
+      symbolList = window.ZS.get('/api/symbols').then((list) => {
+        dl.innerHTML = list.map((s) => `<option value="${s}"></option>`).join('');
+        return list;
+      }).catch(() => { symbolList = null; return []; });
+    }
+    const pick = async () => {
+      const sym = input.value.trim().toUpperCase();
+      if (!sym) return;
+      const list = await (symbolList || Promise.resolve([]));
+      if (!list.length || list.includes(sym)) {
+        input.value = '';
+        input.blur();
+        onPick(sym);
+      } else {
+        input.setCustomValidity(`${sym} isn't an F&O stock`);
+        input.reportValidity();
+        setTimeout(() => input.setCustomValidity(''), 1500);
+      }
+    };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') pick(); });
+    input.addEventListener('change', () => { if (symbolList) symbolList.then((l) => { if (l.includes(input.value.trim().toUpperCase())) pick(); }); });
+  };
 
   /** Background for a value on a diverging red–neutral–green scale, capped at ±cap. */
   W.heat = function (v, cap) {

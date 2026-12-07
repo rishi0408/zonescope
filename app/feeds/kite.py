@@ -2,10 +2,13 @@
 
 * Stocks: every underlying that has an NFO stock future, matched to its NSE equity.
 * Open interest: the nearest stock future that does not expire today.
-* History: daily candles (ADR, previous close) and today's 5-minute candles, loaded at
+* History: up to 400 days of daily candles (ADR, previous close, 52-week range, returns;
+  only the last 80 bars stay in memory) and today's 5-minute candles, loaded at
   ~2.5 requests/s to stay under Kite's 3/s limit, with daily candles cached per session.
-* Live: KiteTicker in FULL mode (price, volume, VWAP, OHLC, OI); ticks build the
-  5-minute bars. At 09:15 the previous session rolls into history without new downloads.
+  Earlier sessions' intraday candles aren't fetched here, so 15- and 60-minute readings
+  start from today's bars.
+* Live: KiteTicker in FULL mode (price, volume, VWAP, OHLC, OI, top-5 depth); ticks build
+  the 5-minute bars. At 09:15 the previous session rolls into history without new downloads.
 """
 from __future__ import annotations
 
@@ -17,8 +20,9 @@ from datetime import date, datetime, timedelta
 
 from ..market_time import (CLOSE, IST, OPEN, at, is_trading_day, market_status,
                            session_date_for)
+from ..indicators import history_stats
 from ..models import INDICES, Bar
-from ..store import bars_vwap
+from ..store import bars_vwap, parse_depth, quote_range
 from ..universe import INDEX_FUT_NAMES, sector_of
 
 log = logging.getLogger("zonescope.kite")
@@ -252,19 +256,23 @@ class KiteFeed:
                 time.sleep(1 + attempt)
         return []
 
-    def _daily(self, kite, sym: str, token: int, sd: date) -> list[Bar]:
+    def _daily(self, kite, sym: str, token: int, sd: date) -> tuple[list[Bar], dict]:
+        """(last 80 daily bars, stats from up to a year of them), cached per session."""
         path = self.s.cache_dir / "daily" / sd.isoformat() / f"{sym.replace('&', '_')}.json"
         if path.exists():
             try:
-                return [Bar(*row) for row in json.loads(path.read_text())]
-            except (ValueError, TypeError):
+                data = json.loads(path.read_text())
+                if isinstance(data, dict):          # older files (a bare list) are fetched again
+                    return [Bar(*row) for row in data["daily"]], data["stats"]
+            except (ValueError, TypeError, KeyError):
                 pass
-        rows = self._hist(kite, token, at(sd - timedelta(days=120), OPEN), at(sd - timedelta(days=1), CLOSE), "day")
-        bars = [_to_bar(r) for r in rows if _row_date(r) < sd]
+        rows = self._hist(kite, token, at(sd - timedelta(days=400), OPEN), at(sd - timedelta(days=1), CLOSE), "day")
+        full = [_to_bar(r) for r in rows if _row_date(r) < sd]
+        bars, stats = full[-80:], history_stats(full)
         if bars:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps([[b.t, b.o, b.h, b.l, b.c, b.v] for b in bars]))
-        return bars
+            path.write_text(json.dumps({"daily": [[b.t, b.o, b.h, b.l, b.c, b.v] for b in bars], "stats": stats}))
+        return bars, stats
 
     def _load_history(self, kite, sd: date, universe, index_token, stop: threading.Event) -> None:
         total = len(universe)
@@ -282,7 +290,7 @@ class KiteFeed:
         for i, (sym, eq_tok, fut_tok) in enumerate(universe):
             if stop.is_set():
                 return
-            daily = self._daily(kite, sym, eq_tok, sd)
+            daily, stats = self._daily(kite, sym, eq_tok, sd)
             now = self.now()
             intraday: list[Bar] = []
             if now >= at(sd, OPEN):
@@ -295,10 +303,10 @@ class KiteFeed:
                     prev_oi = float(r["oi"])
                 elif _row_date(r) == sd and r.get("oi"):
                     last_oi = float(r["oi"])
-            self._apply_history(sym, daily, intraday, prev_oi, last_oi, now.timestamp())
+            self._apply_history(sym, daily, intraday, prev_oi, last_oi, now.timestamp(), stats)
             self.store.set_loading(i + 1, total)
 
-    def _apply_history(self, sym, daily, intraday, prev_oi, last_oi, now_ts) -> None:
+    def _apply_history(self, sym, daily, intraday, prev_oi, last_oi, now_ts, stats=None) -> None:
         closed = [b for b in intraday if b.t + 300 <= now_ts]
         partial = intraday[-1] if intraday and intraday[-1].t + 300 > now_ts else None
         with self.store.lock:
@@ -306,6 +314,8 @@ class KiteFeed:
             if st is None:
                 return
             st.daily = daily[-80:]
+            if stats:
+                st.stats = stats
             if daily:
                 st.prev_close, st.prev_high, st.prev_low = daily[-1].c, daily[-1].h, daily[-1].l
             st.builder.seed(closed, partial)
@@ -399,6 +409,9 @@ class KiteFeed:
                 ohlc = tk.get("ohlc") or {}
                 if ohlc.get("open"):
                     st.day_open = float(ohlc["open"])
+                rng = quote_range(ohlc)
+                if rng:
+                    st.day_range = rng
                 if tk.get("average_traded_price"):
                     st.vwap = float(tk["average_traded_price"])
                 if tk.get("total_buy_quantity") and tk.get("total_sell_quantity"):
@@ -406,6 +419,9 @@ class KiteFeed:
                     st.book_sell = float(tk["total_sell_quantity"])
                 if tk.get("volume_traded"):
                     st.volume = float(tk["volume_traded"])
+                book = parse_depth(tk.get("depth"))
+                if book is not None:
+                    st.depth = book
                 if live:
                     ts = tk.get("exchange_timestamp") or tk.get("last_trade_time")
                     ts = ts.timestamp() if isinstance(ts, datetime) else now.timestamp()

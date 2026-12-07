@@ -4,6 +4,11 @@ Each replay generates one session for every stock in the sector map: 60 days of 
 history, a gap at the open, a day drift built from a market, a sector and a stock
 factor, and a few pullback-then-impulse episodes so order blocks form the way they do
 on real charts. The clock runs DEMO_SPEED times faster than real time and loops.
+
+The Stocks pages also get a year of older daily bars (for 52-week and 1-year figures),
+earlier sessions' 5-minute closes (for 15- and 60-minute readings), a top-5 order book
+and a circuit band. These come from separate random streams, so adding them changed
+nothing in the market above for a given seed.
 """
 from __future__ import annotations
 
@@ -12,15 +17,20 @@ import random
 import time
 import zlib
 from dataclasses import dataclass
+from functools import lru_cache
 from datetime import date, datetime, timedelta
 
+from ..indicators import history_stats
 from ..market_time import IST, OPEN, SESSION_MINUTES, at, epoch, previous_trading_day
 from ..models import Bar
+from ..store import MTF_KEEP
 from .. import options_math as om
 from ..universe import demo_universe
 from . import demo_market
 
 HOLD_MINUTES = 20     # session minutes the closing board stays up before the replay restarts
+OLDER_DAYS = 200      # extra daily bars before the 60 recent ones, for yearly figures
+MTF_SESSIONS = 8      # earlier sessions of 5-minute closes
 
 
 def _tick(x: float) -> float:
@@ -104,6 +114,87 @@ def _gen_daily(rng: random.Random, price: float, adr: float, session_date: date,
     return out
 
 
+@lru_cache(maxsize=8)
+def _days_before(first: date, n: int) -> tuple[int, ...]:
+    """Session-open epochs of the n trading days before `first`, oldest first."""
+    days, d = [], first
+    for _ in range(n):
+        d = previous_trading_day(d)
+        days.append(epoch(at(d, OPEN)))
+    return tuple(reversed(days))
+
+
+def _t(x: float) -> float:
+    return round(x * 20) / 20          # the 0.05 tick, cheaper than _tick for bulk history
+
+
+def _older_daily(rng: random.Random, recent: list[Bar], adr: float, n: int = OLDER_DAYS,
+                 trend_sd: float = 0.0012) -> list[Bar]:
+    """n daily bars before recent[0], with a yearly drift, ending where recent[0] opens.
+
+    trend_sd is the drift per session: 0.0012 is about ±30% a year at one sigma.
+    """
+    times = _days_before(datetime.fromtimestamp(recent[0].t, IST).date(), n)
+    g, u, ex = rng.gauss, rng.random, math.exp
+    drift = ex(rng.gauss(0, trend_sd))
+    rows, p = [], 1.0
+    for _ in times:
+        o = p * (1 + g(0, 0.25 * adr))
+        span = adr * ex(g(0, 0.3))
+        lo = o * (1 - span * (0.15 + 0.7 * u()))
+        hi = max(lo * (1 + span), o)
+        lo = min(lo, o)
+        c = lo + (hi - lo) * u()
+        rows.append((o, hi, lo, c))
+        p = c * drift
+    f = recent[0].o / p
+    return [Bar(t, _t(o * f), _t(h * f), _t(l * f), _t(c * f), 0.0) for t, (o, h, l, c) in zip(times, rows)]
+
+
+def _session_closes(rng: random.Random, bar: Bar, n: int = SESSION_MINUTES // 5) -> list[float]:
+    """n 5-minute closes through one daily bar: a random walk pinned from its open to its close."""
+    sigma = (bar.h - bar.l) / (2.5 * math.sqrt(n)) or bar.c * 1e-4
+    g = rng.gauss
+    walk, w = [], 0.0
+    for _ in range(n):
+        w += g(0, sigma)
+        walk.append(w)
+    step = (walk[-1] - (bar.c - bar.o)) / n
+    o, h, l = bar.o, bar.h, bar.l
+    out = [_t(min(h, max(l, o + x - step * (i + 1)))) for i, x in enumerate(walk)]
+    out[-1] = bar.c
+    return out
+
+
+def _mtf_closes(rng: random.Random, daily: list[Bar]) -> dict:
+    c5, c15, c60 = [], [], []
+    for bar in daily[-MTF_SESSIONS:]:
+        closes = _session_closes(rng, bar)
+        c5 += closes
+        c15 += closes[2::3]
+        c60 += closes[11::12] + ([closes[-1]] if len(closes) % 12 else [])
+    return {"c5": c5[-MTF_KEEP["c5"]:], "c15": c15[-MTF_KEEP["c15"]:], "c60": c60[-MTF_KEEP["c60"]:]}
+
+
+def _demo_depth(sym: str, minute: int, ltp: float, ratio: float, base_qty: float) -> tuple:
+    """A plausible top-5 book around ltp, the same for a given stock and minute."""
+    r = random.Random(zlib.crc32(f"{sym}:{minute}".encode()))
+    tick = 0.05 if ltp < 1000 else 0.10 if ltp < 5000 else 0.50
+    gap = r.choice((1, 1, 1, 2, 2, 3))                  # spread in ticks
+    best_bid = round(math.floor(ltp / tick + 1e-9) * tick, 2)
+    best_ask = round(best_bid + gap * tick, 2)
+    bids, asks = [], []
+    pb, pa = best_bid, best_ask
+    for i in range(5):
+        qb = int(base_qty * 2 * ratio * r.lognormvariate(0, 0.6) * (1 + 0.25 * i)) + 1
+        qa = int(base_qty * 2 * (1 - ratio) * r.lognormvariate(0, 0.6) * (1 + 0.25 * i)) + 1
+        bids.append((round(pb, 2), qb, max(1, qb // r.randint(40, 400))))
+        asks.append((round(pa, 2), qa, max(1, qa // r.randint(40, 400))))
+        pb -= tick * r.choice((1, 1, 2))
+        pa += tick * r.choice((1, 1, 2))
+    return bids, asks
+
+
 def _vix_minutes(rng: random.Random, v0: float, nifty: list[tuple]) -> list[tuple]:
     """India VIX for the demo: moves against NIFTY's minute returns and drifts back to its mean."""
     out, v, prev = [], v0 * (1 + rng.gauss(0, 0.02)), nifty[0][0]
@@ -139,6 +230,7 @@ class DemoFeed:
         self.index_days: dict[str, _Day] = {}
         self._meta = None
         self._carry = 0.0
+        self._depth_min: int | None = None
         self.session_min = 0.0
         self._now = at(self.session_date, OPEN)
 
@@ -183,7 +275,9 @@ class DemoFeed:
         market = rng.gauss(0, 0.35)
         universe = demo_universe()
         sector_f = {sec: rng.gauss(0, 0.35) for sec in sorted({s for _, s in universe})}   # sorted: same market every run
+        r3 = random.Random(self.s.demo_seed * 1000 + loop + 700_000)   # Stocks-page extras, own stream
         self.days = {}
+        self._depth_min = None
         for sym, sec in universe:
             price = round(math.exp(rng.uniform(math.log(90), math.log(5500))), 1)
             adr = rng.uniform(0.012, 0.034)
@@ -207,8 +301,13 @@ class DemoFeed:
             oi_trend = rng.uniform(0.01, 0.10) if build else -rng.uniform(0.01, 0.08)
             self.days[sym] = _Day(minutes, _aggregate(minutes, session_open), cum_pv, cum_v,
                                   prev_oi, oi_trend, rng.uniform(0, 6.28), adr)
-            store.new_stock(sym, sec, daily=daily, prev_close=prev.c, prev_high=prev.h,
-                            prev_low=prev.l, prev_oi=prev_oi)
+            full = _older_daily(r3, daily, adr) + daily
+            stats = history_stats(full)
+            # the generated daily volumes are placeholders; size the average to today's turnover
+            stats["avg_vol20"] = base_vol * SESSION_MINUTES * 3.0 * r3.uniform(0.75, 1.3)
+            store.new_stock(sym, sec, daily=full[-80:], prev_close=prev.c, prev_high=prev.h,
+                            prev_low=prev.l, prev_oi=prev_oi, stats=stats, mtf=_mtf_closes(r3, daily),
+                            circuit=(_tick(prev.c * 0.9), _tick(prev.c * 1.1)))
         # NIFTY 50 reference
         idx_prev = round(rng.uniform(23000, 27000), 2)
         idx_min = _gen_minutes(rng, idx_prev * (1 + rng.gauss(0, 0.002)), 0.009, market, False, 1.0)
@@ -239,6 +338,8 @@ class DemoFeed:
                 ix.daily = _gen_daily(r2, prev[iid], 0.055 if iid == "VIX" else 0.011, self.session_date)
                 last = ix.daily[-1]
                 last.c, last.h, last.l = prev[iid], max(last.h, prev[iid]), min(last.l, prev[iid])
+                adr = 0.055 if iid == "VIX" else 0.011
+                ix.stats = history_stats(_older_daily(r3, ix.daily, adr, trend_sd=0.0005) + ix.daily)
 
     # -------------------------------------------------------------- reveal up to "now"
 
@@ -291,13 +392,21 @@ class DemoFeed:
                     st.oi_bars[-1] = (st.oi_bars[-1][0], st.oi)
                 else:
                     st.oi_bars = [(store.session_open + i * 300, oi_at(min((i + 1) * 5, m))) for i in range(n_bars)]
-                tilt = ((zlib.crc32(sym.encode()) % 200) - 100) / 1e5
+                crc = zlib.crc32(sym.encode())
+                tilt = ((crc % 200) - 100) / 1e5
+                if crc % 7 == 0:                       # about one in seven trades below carry, as before a dividend
+                    tilt -= 0.004 + (crc % 60) / 1e4
                 st.fut_ltp = round(round(ltp * math.exp(om.RATE * self._carry) * (1 + tilt) / 0.05) * 0.05, 2)
                 move = (ltp / st.day_open - 1) / max(day.adr, 1e-6)
                 ratio = 0.5 + 0.12 * math.tanh(move) + 0.06 * math.sin(m / 7 + day.oi_phase)
                 st.book_buy = float(int(1e5 * ratio))
                 st.book_sell = float(int(1e5 * (1 - ratio)))
                 st.volume = day.cum_v[n_full] + (mins[n_full][4] * f if n_full < SESSION_MINUTES else 0.0)
+                book = st.depth
+                if (n_full != self._depth_min or book is None    # a new simulated book each minute,
+                        or not book[0][0][0] <= ltp <= book[1][0][0]):   # or when the price leaves the spread
+                    st.depth = _demo_depth(sym, n_full, ltp, ratio, mins[min(n_full, SESSION_MINUTES - 1)][4])
+            self._depth_min = n_full
             closed_n = n_full // 5
             for iid, day in self.index_days.items():
                 ix = store.indices.get(iid)

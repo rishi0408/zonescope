@@ -3,18 +3,23 @@
 * Stocks: every underlying with an NSE stock future in Upstox's public instrument
   list, linked to its NSE equity. OI comes from the nearest future that does not
   expire today.
-* History, once per session and cached: daily candles (ADR, previous close and
-  previous-day high/low) and the nearest future's daily OI.
+* History, once per session and cached: up to 400 days of daily candles in one call
+  (ADR, previous close and previous-day high/low, plus 52-week high/low, returns and
+  long averages, kept as a few numbers; only the last 80 bars stay in memory) and the
+  nearest future's daily OI.
+* Earlier sessions' 5-minute candles (for 15- and 60-minute readings): one call per
+  stock after boot, a few each loop pass and never during a bar refresh, cached.
 * Live: a Full Market Quote call every few seconds for all stocks and futures (price,
-  day open, VWAP, volume, OI). Those samples build the forming 5-minute bar. After
+  day open, VWAP, volume, OI, the top 5 bid/ask levels and the day's circuit band). Those samples build the forming 5-minute bar. After
   each 5-minute close the exchange's own 5-minute candles replace the sampled bars:
   every time for the stocks on the board, and a third of the rest each time.
 * Indices: NIFTY 50, NIFTY BANK, FIN SERVICE, MID SELECT and INDIA VIX ride the same
   quote calls; their candles are fetched like a stock's.
 * Option chains: only when someone opens a view that needs one (see chains.py).
 * Budget: each Upstox API allows 2,000 calls per 30 minutes. This uses about 720
-  quote calls and about 650 candle calls per 30 minutes while the market is open, and
-  every call goes through the board's RateBudget (budget.py).
+  quote calls and about 650 candle calls per 30 minutes while the market is open, plus
+  about 220 candle calls once per session for the earlier-session candles, and every
+  call goes through the board's RateBudget (budget.py).
 
 It only ever sends GET requests. The Analytics Token cannot place or change orders.
 """
@@ -35,10 +40,11 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from .. import instruments
+from ..indicators import history_stats, regroup_closes
 from ..market_time import (CLOSE, IST, OPEN, SESSION_MINUTES, at, is_trading_day, market_status,
                            session_date_for, session_open_epoch)
 from ..models import INDICES, Bar
-from ..store import bars_vwap
+from ..store import MTF_KEEP, bars_vwap, parse_depth, quote_range
 from ..universe import sector_of
 from .chains import Busy
 
@@ -50,6 +56,9 @@ INDEX_KEY = "NSE_INDEX|Nifty 50"
 CANDLE_GAP = 0.2         # seconds between candle requests: 5/s, well under 50/s and 500/min
 QUOTE_BATCH = 250        # keys per quote request (Upstox allows 500; smaller keeps URLs short)
 OFF_HOURS_QUOTES = 900   # seconds between quote polls while the market is closed
+DAILY_DAYS = 400         # calendar days of daily candles: a year of sessions plus room for holidays
+MTF_DAYS = 12            # calendar days of earlier 5-minute candles (about 8 sessions)
+MTF_PER_PASS = 4         # stocks handled per loop pass by the slow earlier-candle fetch
 UA = "ZoneScope/1.0"
 
 
@@ -190,6 +199,7 @@ class UpstoxFeed:
         self._booted = False
         self._last_req = 0.0
         self._rotate = 0
+        self._mtf_pending: list[tuple[str, str]] = []    # (symbol, equity key) still to fetch
 
     # -------------------------------------------------------------- feed protocol
 
@@ -286,6 +296,8 @@ class UpstoxFeed:
                     next_bars = self._next_bar_refresh()
                 elif not live:
                     next_bars = self._next_bar_refresh()
+                if self._mtf_pending and not (live and self.now().timestamp() >= next_bars):
+                    self.load_mtf_step(client, stop)
             except RateLimited:
                 self.store.set_note("Upstox rate limit reached. Pausing for a minute.")
                 stop.wait(60)
@@ -411,6 +423,9 @@ class UpstoxFeed:
                 day_open = (v.get("ohlc") or {}).get("open")
                 if day_open:
                     st.day_open = float(day_open)
+                rng = quote_range(v.get("ohlc"))
+                if rng:
+                    st.day_range = rng
                 if v.get("average_price"):
                     st.vwap = float(v["average_price"])
                 if v.get("total_buy_quantity") and v.get("total_sell_quantity"):
@@ -418,6 +433,12 @@ class UpstoxFeed:
                     st.book_sell = float(v["total_sell_quantity"])
                 if v.get("volume"):
                     st.volume = float(v["volume"])
+                book = parse_depth(v.get("depth"))
+                if book is not None:
+                    st.depth = book
+                lo, hi = _f(v.get("lower_circuit_limit")), _f(v.get("upper_circuit_limit"))
+                if lo and hi:                                 # Upstox sends these as float32 noise
+                    st.circuit = (round(lo, 2), round(hi, 2))
                 if st.prev_close is None and net is not None:
                     st.prev_close = float(ltp) - float(net)
                 if live:
@@ -455,45 +476,98 @@ class UpstoxFeed:
         return [b for d, b, _ in parse_candles(rows) if d == sd and b.t < end]
 
     def _history_cached(self, client, sym: str, eq: str, fut: str, sd: date):
+        """(last 80 daily bars, previous futures OI, stats from up to a year of bars), cached per session."""
         path = self._cache_dir() / sd.isoformat() / f"{sym.replace('&', '_')}.json"
         if path.exists():
             try:
                 data = json.loads(path.read_text())
-                return [Bar(*row) for row in data["daily"]], data.get("prev_oi")
+                if "stats" in data:          # files from before the yearly stats are fetched again
+                    return [Bar(*row) for row in data["daily"]], data.get("prev_oi"), data["stats"]
             except (ValueError, TypeError, KeyError):
                 pass
-        rows = parse_candles(self._candle(client.historical, eq, "days", 1, sd - timedelta(days=1), sd - timedelta(days=120)))
-        daily = [b for d, b, _ in rows if d < sd]
+        rows = parse_candles(self._candle(client.historical, eq, "days", 1, sd - timedelta(days=1),
+                                          sd - timedelta(days=DAILY_DAYS)))
+        full = [b for d, b, _ in rows if d < sd]
+        stats = history_stats(full)
+        daily = full[-80:]
         frows = parse_candles(self._candle(client.historical, fut, "days", 1, sd, sd - timedelta(days=12)))
         prev_oi = next((float(oi) for d, _, oi in reversed(frows) if d < sd and oi), None)
         if daily:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"daily": [[b.t, b.o, b.h, b.l, b.c, b.v] for b in daily], "prev_oi": prev_oi}))
-        return daily, prev_oi
+            path.write_text(json.dumps({"daily": [[b.t, b.o, b.h, b.l, b.c, b.v] for b in daily],
+                                        "prev_oi": prev_oi, "stats": stats}))
+        return daily, prev_oi, stats
+
+    # -------------------------------------------------------------- earlier sessions' 5-minute closes
+
+    def _mtf_cached(self, client, sym: str, eq: str, sd: date) -> dict:
+        """Closes of 5-, 15- and 60-minute bars from the sessions before sd, oldest first."""
+        path = self._cache_dir() / sd.isoformat() / "_mtf" / f"{sym.replace('&', '_')}.json"
+        if path.exists():
+            try:
+                return json.loads(path.read_text())
+            except ValueError:
+                pass
+        rows = parse_candles(self._candle(client.historical, eq, "minutes", 5, sd - timedelta(days=1),
+                                          sd - timedelta(days=MTF_DAYS)))
+        by_day: dict[date, list[Bar]] = {}
+        for d, b, _ in rows:
+            if d < sd:
+                by_day.setdefault(d, []).append(b)
+        mtf = {"c5": [], "c15": [], "c60": []}
+        for d in sorted(by_day):
+            t0 = session_open_epoch(d)
+            bars = [b for b in by_day[d] if t0 <= b.t < t0 + SESSION_MINUTES * 60]
+            mtf["c5"] += [b.c for b in bars]
+            mtf["c15"] += regroup_closes(bars, t0, 15)
+            mtf["c60"] += regroup_closes(bars, t0, 60)
+        mtf = {k: v[-MTF_KEEP[k]:] for k, v in mtf.items()}
+        if mtf["c5"]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(mtf))
+        return mtf
+
+    def load_mtf_step(self, client, stop: threading.Event) -> None:
+        """Fetch a few stocks' earlier-session candles (the slow pass after boot)."""
+        sd = self.store.session_date
+        for _ in range(MTF_PER_PASS):
+            if stop.is_set() or not self._mtf_pending or sd is None:
+                return
+            sym, eq = self._mtf_pending.pop(0)
+            mtf = self._mtf_cached(client, sym, eq, sd)
+            with self.store.lock:
+                st = self.store.stocks.get(sym)
+                if st is not None and mtf.get("c5"):
+                    st.mtf = mtf
 
     def _index_keys(self) -> dict[str, str]:
         return {sym: key for key, (kind, sym) in self.keys.items() if kind == "index"}
 
     def _load_index_history(self, client, sd: date, stop: threading.Event) -> None:
-        """90 days of daily candles (cached per session) and today's 5-minute bars, per index."""
+        """Daily candles (90 kept, a year's stats; cached per session) and today's 5-minute bars, per index."""
         for iid, key in self._index_keys().items():
             if stop.is_set():
                 return
             path = self._cache_dir() / sd.isoformat() / f"_index_{iid}.json"
             daily: list[Bar] = []
+            stats: dict = {}
             if path.exists():
                 try:
-                    daily = [Bar(*row) for row in json.loads(path.read_text())]
-                except (ValueError, TypeError):
+                    data = json.loads(path.read_text())
+                    if isinstance(data, dict):          # older files (a bare list) are fetched again
+                        daily, stats = [Bar(*row) for row in data["daily"]], data["stats"]
+                except (ValueError, TypeError, KeyError):
                     daily = []
             if not daily:
                 rows = parse_candles(self._candle(client.historical, key, "days", 1, sd - timedelta(days=1),
-                                                  sd - timedelta(days=130)))
-                daily = [b for d, b, _ in rows if d < sd][-90:]
+                                                  sd - timedelta(days=DAILY_DAYS)))
+                full = [b for d, b, _ in rows if d < sd]
+                daily, stats = full[-90:], history_stats(full)
                 if daily:
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(json.dumps([[b.t, b.o, b.h, b.l, b.c, b.v] for b in daily]))
-            self.apply_index_history(iid, daily, self._intraday(client, key, sd))
+                    path.write_text(json.dumps({"daily": [[b.t, b.o, b.h, b.l, b.c, b.v] for b in daily],
+                                                "stats": stats}))
+            self.apply_index_history(iid, daily, self._intraday(client, key, sd), stats)
 
     def refresh_index_bars(self, client, stop: threading.Event) -> None:
         sd = self.store.session_date
@@ -504,7 +578,7 @@ class UpstoxFeed:
             if bars:
                 self.apply_index_history(iid, None, bars)
 
-    def apply_index_history(self, iid: str, daily, intraday: list[Bar]) -> None:
+    def apply_index_history(self, iid: str, daily, intraday: list[Bar], stats: dict | None = None) -> None:
         now_ts = self.now().timestamp()
         closed = [b for b in intraday if b.t + 300 <= now_ts]
         partial = intraday[-1] if intraday and intraday[-1].t + 300 > now_ts else None
@@ -516,6 +590,8 @@ class UpstoxFeed:
                 ix.daily = daily
                 if ix.prev_close is None:
                     ix.prev_close = daily[-1].c
+            if stats:
+                ix.stats = stats
             if closed or partial:
                 ix.builder.seed(closed, partial)
             bars = ix.bars()
@@ -534,9 +610,10 @@ class UpstoxFeed:
         for i, (sym, eq, fut) in enumerate(self.universe):
             if stop.is_set():
                 return
-            daily, prev_oi = self._history_cached(client, sym, eq, fut, sd)
-            self.apply_history(sym, daily, prev_oi, self._intraday(client, eq, sd))
+            daily, prev_oi, stats = self._history_cached(client, sym, eq, fut, sd)
+            self.apply_history(sym, daily, prev_oi, self._intraday(client, eq, sd), stats)
             self.store.set_loading(i + 1, total)
+        self._mtf_pending = [(sym, eq) for sym, eq, _ in self.universe]
 
     def refresh_bars(self, client, stop: threading.Event) -> None:
         """Replace sampled bars with the exchange's 5-minute candles."""
@@ -558,7 +635,7 @@ class UpstoxFeed:
                 if bars:
                     self.apply_history(sym, None, None, bars)
 
-    def apply_history(self, sym, daily, prev_oi, intraday: list[Bar]) -> None:
+    def apply_history(self, sym, daily, prev_oi, intraday: list[Bar], stats: dict | None = None) -> None:
         now_ts = self.now().timestamp()
         closed = [b for b in intraday if b.t + 300 <= now_ts]
         partial = intraday[-1] if intraday and intraday[-1].t + 300 > now_ts else None
@@ -571,6 +648,8 @@ class UpstoxFeed:
                 st.prev_close, st.prev_high, st.prev_low = daily[-1].c, daily[-1].h, daily[-1].l
             if prev_oi:
                 st.prev_oi = prev_oi
+            if stats:
+                st.stats = stats
             if closed or partial:
                 st.builder.seed(closed, partial)
             bars = st.builder.closed + ([st.builder.partial] if st.builder.partial else [])
@@ -584,6 +663,7 @@ class UpstoxFeed:
 
 
 PREOPEN_AUCTION = dtime(9, 0)
+
 
 
 def _f(v) -> float | None:

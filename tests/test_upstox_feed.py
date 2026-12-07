@@ -373,3 +373,110 @@ def test_option_candles_fall_back_to_30_minutes_for_a_closed_session(tmp_path):
     t, close, vol, oi = bars[0]
     assert (t, close, vol, oi) == (int(at(fri, OPEN).timestamp()), 10.5, 100, 5000.0)
     assert bars[-1][0] - bars[0][0] == 12 * 1800
+
+
+# ---------------------------------------------------------------- Stocks pages: yearly stats, earlier candles, book
+
+class MinuteUpstox(FakeUpstox):
+    """Also answers 5-minute history: 75 candles a weekday, closing at 100 + day number + bar/100."""
+
+    def historical(self, key, unit, interval, to_date, from_date):
+        if unit != "minutes":
+            return super().historical(key, unit, interval, to_date, from_date)
+        self.calls.append(("historical", key, unit, to_date, from_date))
+        rows, d = [], from_date
+        while d <= to_date:
+            if d.weekday() < 5:
+                for i in range(77):                          # 77: two post-close candles that must be dropped
+                    t = at(d, OPEN) + timedelta(minutes=5 * i)
+                    c = 100 + d.day + i / 100
+                    rows.append([iso(t), c, c, c, c, 10, 0])
+            d += timedelta(days=1)
+        return list(reversed(rows))
+
+
+def test_daily_history_reads_a_year_but_keeps_80_bars(tmp_path):
+    _, store, feed, fake = make(tmp_path)
+    feed.boot(fake, threading.Event())
+    days = [c for c in fake.calls if c[0] == "historical" and c[2] == "days" and c[1].startswith("NSE_EQ")]
+    assert days and all((c[3] - c[4]).days == 399 for c in days)        # one call reaches 400 days back
+    sbin = store.stocks["SBIN"]
+    assert len(sbin.daily) == 80
+    assert sbin.stats["sessions"] > 250 and sbin.stats["high_52w"] == 102 and sbin.stats["ref"]["1y"] == 101
+    assert store.indices["NIFTY"].stats["sessions"] > 250 and len(store.indices["NIFTY"].daily) == 90
+
+
+def test_cached_history_without_stats_is_fetched_again(tmp_path):
+    import json
+    _, store, feed, fake = make(tmp_path)
+    folder = tmp_path / "upstox" / TODAY.isoformat()
+    folder.mkdir(parents=True)
+    (folder / "SBIN.json").write_text(json.dumps({"daily": [[1, 1, 1, 1, 1, 1]], "prev_oi": 5}))   # an older file
+    (folder / "_index_NIFTY.json").write_text(json.dumps([[1, 1, 1, 1, 1, 1]]))
+    feed.boot(fake, threading.Event())
+    assert len(store.stocks["SBIN"].daily) == 80 and store.stocks["SBIN"].stats
+    assert json.loads((folder / "SBIN.json").read_text())["stats"]["sessions"] > 250
+    assert isinstance(json.loads((folder / "_index_NIFTY.json").read_text()), dict)
+
+
+def test_quotes_bring_the_top_five_book_and_price_band(tmp_path):
+    _, store, feed, fake = make(tmp_path)
+    feed.boot(fake, threading.Event())
+    depth = {"buy": [{"quantity": 120, "price": 104.95, "orders": 3}, {"quantity": 80, "price": 104.9, "orders": 1}],
+             "sell": [{"quantity": 60, "price": 105.05, "orders": 2}, {"quantity": 0, "price": 0, "orders": 0}]}
+    feed.apply_quotes({"x": {"instrument_token": "NSE_EQ|INE062A01020", "last_price": 105.0, "net_change": 4.0,
+                             "depth": depth, "lower_circuit_limit": 90.9000015258789, "upper_circuit_limit": 111.1,
+                             "ohlc": {"open": 101.0, "high": 106.2, "low": 100.4, "close": 105.0}}})
+    sbin = store.stocks["SBIN"]
+    assert sbin.day_range == (100.4, 106.2)
+    assert sbin.depth == ([(104.95, 120, 3), (104.9, 80, 1)], [(105.05, 60, 2)])   # the empty level is dropped
+    assert sbin.circuit == (90.9, 111.1)
+    empty = {"buy": [{"quantity": 0, "price": 0, "orders": 0}], "sell": []}
+    feed.apply_quotes({"x": {"instrument_token": "NSE_EQ|INE062A01020", "last_price": 105.0, "net_change": 4.0,
+                             "depth": empty}})
+    assert sbin.depth[0][0][0] == 104.95                                  # an empty book keeps the last one seen
+
+
+def test_earlier_session_candles_load_a_few_at_a_time_and_are_cached(tmp_path):
+    fake = MinuteUpstox("t" * 60)
+    _, store, feed, _ = make(tmp_path, client=fake)
+    feed.boot(fake, threading.Event())
+    assert [s for s, _ in feed._mtf_pending] == ["M&M", "SBIN"]
+    assert not any(c[2] == "minutes" for c in fake.calls if c[0] == "historical")   # nothing at boot
+    up.MTF_PER_PASS, keep = 1, up.MTF_PER_PASS
+    try:
+        feed.load_mtf_step(fake, threading.Event())
+        assert store.stocks["M&M"].mtf and not store.stocks["SBIN"].mtf
+        feed.load_mtf_step(fake, threading.Event())
+    finally:
+        up.MTF_PER_PASS = keep
+    sbin = store.stocks["SBIN"]
+    minutes = [c for c in fake.calls if c[0] == "historical" and c[2] == "minutes"]
+    assert len(minutes) == 2 and minutes[0][3] == TODAY - timedelta(days=1) and minutes[0][4] == TODAY - timedelta(days=12)
+    # the last earlier session is Tue 1 Dec: 75 candles (09:15-15:25), closes 101.00 .. 101.74
+    assert sbin.mtf["c5"][-1] == pytest.approx(101.74) and len(sbin.mtf["c5"]) == 100
+    assert sbin.mtf["c15"][-25:] == pytest.approx([101 + i / 100 for i in range(2, 75, 3)])
+    assert sbin.mtf["c60"][-7:] == pytest.approx([101.11, 101.23, 101.35, 101.47, 101.59, 101.71, 101.74])
+    assert len(sbin.mtf["c60"]) == 7 * 7 + 7 or len(sbin.mtf["c60"]) <= 60
+    # a second board (or a restart) reads the cache instead of asking Upstox again
+    fake2 = MinuteUpstox("t" * 60)
+    _, store2, feed2, _ = make(tmp_path, client=fake2)
+    feed2.boot(fake2, threading.Event())
+    feed2.load_mtf_step(fake2, threading.Event())
+    assert store2.stocks["SBIN"].mtf == sbin.mtf
+    assert not any(c[0] == "historical" and c[2] == "minutes" for c in fake2.calls)
+
+
+def test_earlier_candles_wait_while_a_bar_refresh_is_due(tmp_path):
+    fake = MinuteUpstox("t" * 60)
+    _, store, feed, _ = make(tmp_path, client=fake)
+    feed.boot(fake, threading.Event())
+    stop = threading.Event()
+    seen = []
+    feed.refresh_bars = lambda c, s: seen.append("bars")
+    feed.refresh_index_bars = lambda c, s: None
+    feed.load_mtf_step = lambda c, s: (seen.append("mtf"), stop.set())
+    due = iter([0.0])                                                    # a refresh is due right now,
+    feed._next_bar_refresh = lambda: next(due, 1e12)                     # then not again for ages
+    feed._loop(fake, stop)
+    assert seen[:2] == ["bars", "mtf"]                                   # the bar refresh goes first

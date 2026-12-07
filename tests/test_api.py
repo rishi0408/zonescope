@@ -70,3 +70,25 @@ def test_option_chain_routes_check_their_inputs():
         assert c.get("/api/options/chain?symbol=NIFTY&expiry=soon").status_code == 400
         assert c.get("/api/options/chain?symbol=%3Cscript%3E").status_code == 400
         assert c.get("/api/health").json()["rss_mb"] > 0
+
+
+def test_stocks_pages_and_their_inputs():
+    with client() as c:
+        s = c.get("/api/stocks/strength").json()
+        assert s["simulated"] and len(s["rows"]) > 200 and s["nifty"]
+        assert s["rows"][0]["score"] >= s["rows"][-1]["score"]
+        for name in ("basis", "rsi", "trend", "breakouts", "quiet"):
+            r = c.get(f"/api/screens/{name}").json()
+            assert r["name"] == name and len(r["rows"]) > 200 and r["simulated"]
+        assert c.get("/api/screens/nope").status_code == 404
+        sh = c.get("/api/stock/RELIANCE/sheet").json()
+        assert sh["sym"] == "RELIANCE" and len(sh["signals"]) == 9 and sum(sh["tally"].values()) == 9
+        assert sh["range52"]["low"] <= sh["quote"]["ltp"] <= sh["range52"]["high"]
+        d = c.get("/api/stock/RELIANCE/depth").json()
+        assert len(d["bids"]) == len(d["asks"]) == 5 and d["bids"][0][0] < d["asks"][0][0]
+        assert d["profile"]["rows"] and d["circuit"]
+        assert c.get("/api/stock/m%26m/sheet").status_code == 200
+        for path in ("/api/stock/NOPE/sheet", "/api/stock/NOPE/depth"):
+            assert c.get(path).status_code == 404
+        assert c.get("/api/stock/%3Cx%3E/sheet").status_code == 400
+        assert c.get("/api/stock/%3Cx%3E/depth").status_code == 400

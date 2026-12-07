@@ -7,7 +7,7 @@
 <meta name="description" content="NSE F&O market overview, order blocks, option-implied ranges and intraday strength.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101622'/%3E%3Crect x='7' y='13' width='18' height='7' rx='1.5' fill='%2335c98b' opacity='.85'/%3E%3Cpath d='M7 9h18M7 24h18' stroke='%236aa9ff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/css/app.css?v=8">
-<link rel="stylesheet" href="/static/css/views.css?v=4">
+<link rel="stylesheet" href="/static/css/views.css?v=8">
 <script src="/static/js/theme.js?v=1"></script>
 </head>
 <body>
@@ -43,6 +43,21 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18"/><circle cx="16.5" cy="7.5" r="1.6"/><circle cx="7" cy="16" r="1.6"/><circle cx="17" cy="17" r="1.6"/><circle cx="8" cy="7" r="1.6"/></svg>
       <span class="lbl">Futures</span></a>
   </div>
+  <div class="rail-group">
+    <span class="rail-h">Stocks</span>
+    <a href="#strength" data-view="strength" data-src="/static/js/views/strength.js?v=2" title="Strength">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+      <span class="lbl">Strength</span></a>
+    <a href="#screens" data-view="screens" data-src="/static/js/views/screens.js?v=1" title="Screens">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18M6 12h12M10 19h4"/></svg>
+      <span class="lbl">Screens</span></a>
+    <a href="#stock" data-view="stock" data-src="/static/js/views/stock.js?v=3" title="Stock">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 15l3-4 3 2 4-5"/></svg>
+      <span class="lbl">Stock</span></a>
+    <a href="#book" data-view="book" data-src="/static/js/views/book.js?v=4" title="Order Book">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18"/><path d="M11 6H5M11 10H3M11 14H6M11 18H8M13 6h4M13 10h7M13 14h5M13 18h3"/></svg>
+      <span class="lbl">Order Book</span></a>
+  </div>
   <div class="spacer"></div>
   <button type="button" class="rail-mini" id="rail-mini" aria-pressed="false" title="Narrow or widen the menu">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg><span class="lbl">Narrow menu</span>
@@ -77,6 +92,10 @@
   <section class="view chain-v" data-view="chain" aria-label="Option chain"></section>
   <section class="view strikes-v" data-view="strikes" aria-label="Strike open interest and straddle"></section>
   <section class="view futures-v" data-view="futures" aria-label="Futures positioning"></section>
+  <section class="view stocks-v" data-view="strength" aria-label="Strength against NIFTY"></section>
+  <section class="view stocks-v" data-view="screens" aria-label="Stock screens"></section>
+  <section class="view stocks-v" data-view="stock" aria-label="One stock"></section>
+  <section class="view stocks-v" data-view="book" aria-label="Order book"></section>
 
   <section class="view card funnel" data-view="funnel" id="funnel-view" aria-label="Order-flow funnel">
     <div class="fn-bar">
@@ -222,7 +241,7 @@
 </dialog>
 
 <script src="/static/js/router.js?v=1"></script>
-<script src="/static/js/widgets.js?v=4"></script>
+<script src="/static/js/widgets.js?v=6"></script>
 <script src="/static/js/chart.js?v=2"></script>
 <script src="/static/js/app.js?v=11"></script>
 <script src="/static/js/funnel.js?v=7"></script>

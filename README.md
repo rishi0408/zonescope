@@ -1,7 +1,8 @@
 # ZoneScope
 
 A live NSE F&O toolkit: a whole-market overview with option-implied ranges, option
-chains, strike OI and straddle charts, futures positioning, and an order-block and
+chains, strike OI and straddle charts, futures positioning, strength against NIFTY,
+stock screens, a one-page stock check, the top-5 order book, and an order-block and
 liquidity board. It ranks every F&O stock by clean intraday strength every
 few seconds, shows the 20 strongest on each side, picks the best three per side, and draws
 each stock's order block, the level where the setup is wrong, and the liquidity ahead on a
@@ -40,6 +41,29 @@ Pages, in the menu on the left (a menu button on phones):
   unwinding); counts of each, a sector table with a bullish-minus-bearish tilt, the biggest
   movers of each kind, a sortable table with the futures basis and money added, and one
   stock's price and OI through the day.
+- **Strength** (`#strength`): every F&O stock's return against NIFTY over 1 day, 1 week, 1,
+  3 and 6 months and a year, and a 1–99 strength score (a weighted blend of the 1-week to
+  1-year excess returns, ranked across the list). A map puts each stock on 3-month against 1-month
+  excess return, sorting them into Strong, Fading, Recovering and Weak; sector averages and
+  the four other indices sit beside it. Switch between return against NIFTY and the stock's
+  own return.
+- **Screens** (`#screens/basis`): five lists of every F&O stock, each sortable and filterable.
+  **Futures basis**: the near-month premium or discount to spot, its yearly rate, a rough
+  fair value and the gap to it, with the OI build-up. **RSI**: 14-period RSI on 5-minute,
+  15-minute, hourly and daily closes side by side. **Trend**: the 20- and 50-day averages against the
+  200-day, MACD, and recent golden or death crosses. **Breakouts**: 20-day and 52-week highs and lows,
+  the opening range and volume against normal. **Quiet Stocks**: stocks in their tightest band, range
+  and ATR of the last few months, ranked by how coiled they are.
+- **Stock** (`#stock/RELIANCE`): one stock on one page. The quote, the 52-week range and
+  returns, daily and intraday charts with their averages and VWAP, RSI by timeframe, MACD,
+  strength against NIFTY as a line, and a nine-point check (VWAP, the 20-day average, 50
+  against 200 days, daily RSI and MACD, NIFTY, the 20-day range, futures and the order book)
+  that says which way each reading leans.
+- **Order Book** (`#book/RELIANCE`): the top 5 bid and ask levels with orders, the buy and
+  sell quantity waiting in the whole book, the spread, the distance to the price band, and
+  how the buyers' share moved while the page was open; next to it, today's volume at each
+  price with the point of control and value area. Only 5 levels are published, so deeper
+  orders are not shown.
 - **Board**: market picture, the bullish and bearish boards, the selected stock's chart with
   its order blocks and levels, and sector flow.
 - **Funnel** (`#funnel`): every stock's move through the session as a line, flowing into
@@ -219,6 +243,13 @@ that has closed, Upstox publishes the 5-minute option candles some hours later; 
 then ZoneScope uses its 30-minute candles and says so. Futures OI through the day is
 sampled from the quotes ZoneScope already polls, so it adds no calls.
 
+The Stocks pages add little. Daily candles cover 400 days in the same one call per stock
+(only the last 80 bars stay in memory, plus the 52-week high, low and averages). Once per
+session, after the board has loaded, ZoneScope fetches each stock's 5-minute candles for
+the last two weeks, 4 stocks at a time and never while a bar refresh is due: about 220
+calls in all, cached on disk for the rest of the day; they feed the 15-minute and hourly
+RSI. The order book and price band come in the quotes it already polls.
+
 ## Live data with Kite Connect (paid)
 
 0. Install the Kite package: `.venv/bin/pip install -r requirements-kite.txt`.
@@ -235,7 +266,9 @@ daily candles, today's 5-minute candles and the nearest future's OI, about 3 cal
 stock, so roughly 4–5 minutes for ~210 stocks. The header shows `History n/N` and the board
 fills in as stocks load. Daily candles are cached per session in `.cache/daily/`.
 After that, KiteTicker (FULL mode) streams price, volume, VWAP and OI, and ticks build the
-5-minute bars. Outside market hours it shows the last session. If it is running at 09:15,
+5-minute bars; FULL mode also carries the top-5 order book. Kite mode has no
+earlier-session 15-minute and hourly closes, so those RSI columns wait for today's bars.
+Outside market hours it shows the last session. If it is running at 09:15,
 it rolls the previous session into history and starts the new one with no new downloads.
 
 Keep it bound to `127.0.0.1`. Your Kite data is licensed for your own use. Serving it to
@@ -270,6 +303,8 @@ app/
   engine.py        strength, swings, order blocks, levels, board (pure functions)
   market.py        Overview readings: Risk Dial, breadth, leaders, Money Map
   positioning.py   Futures page: build-up per stock, sector totals and tilt
+  stocks.py        Strength, Screens, Stock and Order Book pages (cached per update)
+  indicators.py    EMA, RSI, MACD, ATR, realised volatility, 52-week stats, breakouts, quiet score
   options_math.py  Black-76 prices, greeks, implied volatility, PCR, max pain, implied range
   instruments.py   the day's instrument list, parsed once and shared (universe, indices, expiries)
   store.py         shared market state, runs the engine, builds snapshots
@@ -285,12 +320,15 @@ app/
   feeds/kite.py    Kite Connect history + KiteTicker
   server.py        FastAPI: page, /api/snapshot, /api/stock/{sym}, /api/market, /api/calendar,
                    /api/options/underlyings, /api/options/expiries, /api/options/chain,
-                   /api/options/strike-oi, /api/futures/positioning, /api/stream (SSE), logins
+                   /api/options/strike-oi, /api/futures/positioning, /api/stocks/strength,
+                   /api/screens/{name}, /api/stock/{sym}/sheet, /api/stock/{sym}/depth,
+                   /api/stream (SSE), logins
   boards.py        one board per data source; on the website, one per logged-in person
   upstox_login.py  Log in with Upstox (OAuth) for the website
 static/            index.html, css/, js/router.js (pages and menu), js/app.js (Board), js/funnel.js,
                    js/chart.js (canvas chart), js/widgets.js (sparkline, treemap, line charts),
-                   js/views/ (Overview, Calendar, Option Chain, Strike OI, Futures)
+                   js/views/ (Overview, Calendar, Option Chain, Strike OI, Futures, Strength,
+                   Screens, Stock, Order Book)
 tools/             set_upstox_token.py, set_kite_keys.py (hidden-input helpers that write .env)
 start.command      double-click launcher for macOS (sets up .venv on first run)
 start.bat          double-click launcher for Windows
@@ -313,8 +351,7 @@ Kite mode needs one more package: `.venv/bin/pip install -r requirements-kite.tx
 - Trading journal, saved settings per person, payments.
 - Holidays come from `app/data/holidays.json` (2026 so far); add each year when NSE publishes
   it. Muhurat and other special sessions are not handled.
-- Coming next: relative strength, screens, a stock page, a strategy payoff lab, an IV
-  scan, and lessons with a candle-reading drill.
+- Coming next: a strategy payoff lab, an IV scan, and lessons with a candle-reading drill.
 - Kite mode has no option chains (the F&O pages say so); use Upstox or the demo.
 - Prices are rounded to a 0.05 tick. NSE's price-band tick sizes are not modelled.
 - Sector labels come from a fixed map. New F&O entrants show as "Others" until added.

@@ -8,12 +8,15 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from . import engine
+from .indicators import regroup_closes
 from .bars import BarBuilder
 from .config import Settings
 from .market_time import IST, at, OPEN, session_open_epoch
 from .models import INDICES, Bar, IndexState, Meta, Note, StockInput
 
 log = logging.getLogger("zonescope.store")
+
+MTF_KEEP = {"c5": 100, "c15": 150, "c60": 60}     # earlier-session closes kept per timeframe
 
 
 @dataclass
@@ -37,6 +40,11 @@ class StockState:
     volume: float | None = None          # shares traded so far today
     fut_ltp: float | None = None         # nearest future's last price
     oi_bars: list = field(default_factory=list)   # [(5-minute bar start, futures OI at its end)]
+    stats: dict = field(default_factory=dict)     # from up to a year of daily bars (indicators.history_stats)
+    mtf: dict = field(default_factory=dict)       # earlier sessions' closes: {"c5": [...], "c15": [...], "c60": [...]}
+    depth: tuple | None = None                    # top 5 of the order book: ([(price, qty, orders)] bids, asks)
+    circuit: tuple | None = None                  # (lower, upper) price band for the day
+    day_range: tuple | None = None                # (low, high) so far today, as the exchange reports it
 
     def record_oi(self, ts: float, session_open: int) -> None:
         """Keep the latest futures OI seen in each 5-minute bar of the session."""
@@ -58,6 +66,52 @@ class StockState:
             oi=self.oi, prev_oi=self.prev_oi, book_buy=self.book_buy, book_sell=self.book_sell,
             volume=self.volume,
         )
+
+
+def roll_stats(stats: dict, day: Bar) -> dict:
+    """Fold a finished session into yearly stats kept in memory (the full year is only re-read at
+    the next boot): the 52-week extremes take the new day in; reference closes stay as loaded."""
+    if not stats or not stats.get("high_52w"):
+        return stats
+    out = dict(stats, sessions=stats.get("sessions", 0) + 1)
+    if day.h > out["high_52w"]:
+        out["high_52w"], out["high_52w_t"] = day.h, day.t
+    if day.l < out["low_52w"]:
+        out["low_52w"], out["low_52w_t"] = day.l, day.t
+    return out
+
+
+def parse_depth(depth) -> tuple | None:
+    """A broker's top-5 book ({"buy": [...], "sell": [...]}, levels with price, quantity, orders;
+    Upstox and Kite use the same shape) -> ([(price, qty, orders)] bids best first, asks best first).
+
+    Empty levels (price or quantity 0, as after the close) are dropped; None if both sides are empty.
+    """
+    if not isinstance(depth, dict):
+        return None
+    sides = []
+    for side in ("buy", "sell"):
+        levels = []
+        for lv in depth.get(side) or []:
+            try:
+                p, q = float(lv.get("price") or 0), float(lv.get("quantity") or 0)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if p > 0 and q > 0:
+                levels.append((p, q, int(lv.get("orders") or 0)))
+        sides.append(levels)
+    return (sides[0], sides[1]) if sides[0] or sides[1] else None
+
+
+def quote_range(ohlc) -> tuple | None:
+    """The exchange's (low, high) for the day from a quote's ohlc, or None if missing or nonsense."""
+    if not isinstance(ohlc, dict):
+        return None
+    try:
+        lo, hi = float(ohlc.get("low") or 0), float(ohlc.get("high") or 0)
+    except (TypeError, ValueError):
+        return None
+    return (lo, hi) if 0 < lo <= hi else None
 
 
 def bars_vwap(bars: list[Bar]) -> float | None:
@@ -88,6 +142,8 @@ class Store:
         self.budget = RateBudget()             # this board's share of Upstox's per-user rate limits
         self.market_cache: tuple[int, dict] | None = None
         self.positioning_cache: tuple[int, dict] | None = None
+        self.stocks_cache: tuple[int, dict] | None = None      # stocks.table, per refresh
+        self.stocks_static: dict[str, tuple] = {}             # stocks._static, per stock's daily history
         self._fresh_indices()
 
     @property
@@ -108,7 +164,8 @@ class Store:
             self.session_open = session_open_epoch(session_date)
             self._fresh_indices()
             self.analyses = {}
-            self.market_cache = self.positioning_cache = None
+            self.market_cache = self.positioning_cache = self.stocks_cache = None
+            self.stocks_static = {}
             self._prev_ranks, self._last_ranks, self._rank_minute = {}, {}, None
 
     def new_stock(self, symbol: str, sector: str, **kw) -> StockState:
@@ -138,17 +195,26 @@ class Store:
                               st.ltp or bars[-1].c, sum(b.v for b in bars))
                     st.daily = (st.daily + [day])[-80:]
                     st.prev_close, st.prev_high, st.prev_low = day.c, day.h, day.l
+                    st.stats = roll_stats(st.stats, day)
                 if st.oi:
                     st.prev_oi = st.oi
                 st.builder = BarBuilder(self.session_open)
                 st.ltp = st.day_open = st.vwap = st.volume = None
                 st.book_buy = st.book_sell = None
                 st.oi_bars = []
+                st.depth = st.day_range = None
+                if bars and st.mtf:                        # today's bars become the earlier-session closes
+                    st.mtf = {
+                        "c5": (st.mtf.get("c5", []) + [b.c for b in bars])[-MTF_KEEP["c5"]:],
+                        "c15": (st.mtf.get("c15", []) + regroup_closes(bars, old_open, 15))[-MTF_KEEP["c15"]:],
+                        "c60": (st.mtf.get("c60", []) + regroup_closes(bars, old_open, 60))[-MTF_KEEP["c60"]:],
+                    }
             for ix in self.indices.values():
                 bars = ix.bars()
                 if bars and ix.ltp:
                     day = Bar(old_open, bars[0].o, max(b.h for b in bars), min(b.l for b in bars), ix.ltp, 0)
                     ix.daily = (ix.daily + [day])[-80:]
+                    ix.stats = roll_stats(ix.stats, day)
                 if ix.ltp:
                     ix.prev_close = ix.ltp
                 ix.day_open = ix.day_high = ix.day_low = None

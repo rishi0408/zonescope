@@ -173,3 +173,23 @@ def test_session_rolls_into_history_at_the_open(tmp_path):
     assert store.session_date == date(2026, 12, 3)
     assert sbin.prev_close == last_close and sbin.builder.closed == [] and sbin.ltp is None
     assert sbin.daily[-1].t == int(at(TODAY, OPEN).timestamp())
+
+
+def test_daily_history_brings_yearly_stats_and_ticks_bring_the_book(tmp_path):
+    _, store, feed = _feed(tmp_path)
+    _boot(feed)
+    sbin = store.stocks["SBIN"]
+    assert sbin.stats["high_52w"] == 102 and sbin.stats["low_52w"] == 99
+    assert sbin.stats["sessions"] == len(sbin.daily) > 20
+    cached = (tmp_path / "daily" / TODAY.isoformat() / "SBIN.json").read_text()
+    assert '"stats"' in cached                                          # saved with the bars
+
+    feed.apply_ticks([{
+        "instrument_token": 101, "last_price": 105.0, "exchange_timestamp": NOW,
+        "depth": {"buy": [{"price": 104.95, "quantity": 300, "orders": 4}, {"price": 0, "quantity": 0, "orders": 0}],
+                  "sell": [{"price": 105.05, "quantity": 120, "orders": 2}]},
+    }])
+    assert sbin.depth == ([(104.95, 300.0, 4)], [(105.05, 120.0, 2)])
+    feed.apply_ticks([{"instrument_token": 101, "last_price": 105.1, "exchange_timestamp": NOW,
+                       "depth": {"buy": [], "sell": []}}])
+    assert sbin.depth == ([(104.95, 300.0, 4)], [(105.05, 120.0, 2)])   # an empty book keeps the last one

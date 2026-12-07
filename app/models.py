@@ -63,6 +63,7 @@ class IndexState:
     day_low: float | None = None
     builder: object = None           # BarBuilder for today's 5-minute bars (set by the store)
     daily: list[Bar] = field(default_factory=list)
+    stats: dict = field(default_factory=dict)        # from up to a year of daily bars
 
     def chg(self) -> float | None:
         if self.ltp and self.prev_close:
