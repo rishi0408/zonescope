@@ -7,6 +7,9 @@ wrong, and the liquidity ahead on a 5-minute chart.
 
 Read-only: it never places, changes or cancels orders.
 
+**Live demo:** https://zonescope-2hsj.onrender.com (synthetic market replay; the free server
+sleeps when idle, so the first visit can take about a minute).
+
 Two views, switched at the top of the page:
 
 - **Board**: market picture, the bullish and bearish boards, the selected stock's chart with
