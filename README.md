@@ -100,7 +100,9 @@ containers.
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/rishi0408/zonescope)
 
 The button sets up ZoneScope on [Render](https://render.com) from `render.yaml`: the free
-plan in Singapore, redeploying after each push once the tests pass. The free plan sleeps
+plan in Singapore. To redeploy by itself after each push (once the tests pass), connect
+Render's GitHub app to the repository (Render → Account Settings → Git Providers);
+otherwise click **Manual Deploy → Deploy latest commit** after a change. The free plan sleeps
 after 15 minutes without visitors and takes about a minute to wake; switch `plan` to
 `starter` (always on) once other people log in. Then add the Upstox secrets below in the
 service's **Environment** tab.

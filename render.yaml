@@ -11,7 +11,7 @@ services:
     plan: free
     region: singapore            # closest Render region to India and Upstox
     healthCheckPath: /api/health
-    autoDeployTrigger: checksPass  # redeploy after each push, once GitHub's tests pass
+    autoDeployTrigger: checksPass  # after each push, once GitHub's tests pass (needs Render's GitHub app on the repo)
     envVars:
       - key: SITE_MODE
         value: public
