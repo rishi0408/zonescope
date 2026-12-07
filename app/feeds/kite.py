@@ -387,6 +387,10 @@ class KiteFeed:
                 if kind == "fut":
                     if tk.get("oi"):
                         st.oi = float(tk["oi"])
+                        if live:
+                            st.record_oi(now.timestamp(), self.store.session_open)
+                    if tk.get("last_price") and accept_prices:
+                        st.fut_ltp = float(tk["last_price"])
                     continue
                 price = tk.get("last_price")
                 if not price or not accept_prices:

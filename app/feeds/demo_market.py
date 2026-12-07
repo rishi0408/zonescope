@@ -75,6 +75,34 @@ def build_meta(today: date, stocks: dict[str, float]) -> Instruments:
     return Instruments(today.isoformat(), [], {}, options)
 
 
+def smile_vol(atm_vol: float, k: float, f: float, t: float) -> float:
+    """The demo's volatility smile: a little dearer away from the money, puts dearer than calls."""
+    sd = atm_vol * math.sqrt(t)
+    m = max(-4.0, min(4.0, math.log(k / f) / sd)) if sd > 0 else 0.0
+    return atm_vol * (1 + 0.035 * m * m - 0.06 * m)
+
+
+def option_path(key: str, strike: float, call: bool, expiry: date, underlying: list[tuple[int, float]],
+                atm_vol: float, oi_now: float, prev_oi: float, seed: int, loop: int) -> list[tuple]:
+    """5-minute (time, close, volume, OI) for one demo contract, priced off the underlying's bars.
+    OI moves from yesterday's figure to the chain's current figure along a noisy path."""
+    from datetime import datetime
+    from ..market_time import IST
+    rng = random.Random(zlib.crc32(f"{seed}|{loop}|{key}".encode()))
+    n = len(underlying)
+    out = []
+    for i, (t, spot) in enumerate(underlying):
+        tt = om.years_to_expiry(datetime.fromtimestamp(t + 300, IST), expiry)
+        f = spot * math.exp(om.RATE * tt)
+        price = _tick(om.black76(f, strike, tt, smile_vol(atm_vol, strike, f, tt), call))
+        p = (i + 1) / n
+        wiggle = rng.gauss(0, 0.06) * abs(oi_now - prev_oi) if i < n - 1 else 0.0
+        oi = max(0.0, float(int(prev_oi + (oi_now - prev_oi) * p ** 0.8 + wiggle)))
+        vol = float(int(max(oi_now, 1) * rng.uniform(0.004, 0.03) * (1.8 if i < 6 else 1.0)))
+        out.append((t, price, vol, oi))
+    return out
+
+
 def _tick(x: float) -> float:
     return max(0.05, round(round(x / 0.05) * 0.05, 2))
 
@@ -95,15 +123,13 @@ def chain_rows(symbol: str, spot: float, atm_vol: float, now, expiry: date, seed
     c_width, p_width = rng.uniform(2.5, 4.5), rng.uniform(2.5, 4.5)
     build = 0.88 + 0.12 * min(1.0, session_min / SESSION_MINUTES)
     round_every = step * (10 if is_index and step < 100 else 5)
-    sd = atm_vol * math.sqrt(t)
     rows = []
     for i in range(-n_side, n_side + 1):
         k = centre + i * step
         if k <= 0:
             continue
         x = (k - f) / step                                       # strikes away from the forward
-        m = max(-4.0, min(4.0, math.log(k / f) / sd)) if sd > 0 else 0.0
-        vol = atm_vol * (1 + 0.035 * m * m - 0.06 * m)
+        vol = smile_vol(atm_vol, k, f, t)
         wob = 1 + 0.08 * math.sin(i * 1.7 + loop)
         bonus = 1.6 if abs(k % round_every) < 1e-6 else 1.0
         ce_oi = base * (0.08 + math.exp(-((x - c_peak) / c_width) ** 2)) / (1 + math.exp(-(x + 1.5))) * wob * bonus

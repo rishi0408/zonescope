@@ -35,6 +35,18 @@ class StockState:
     book_buy: float | None = None
     book_sell: float | None = None
     volume: float | None = None          # shares traded so far today
+    fut_ltp: float | None = None         # nearest future's last price
+    oi_bars: list = field(default_factory=list)   # [(5-minute bar start, futures OI at its end)]
+
+    def record_oi(self, ts: float, session_open: int) -> None:
+        """Keep the latest futures OI seen in each 5-minute bar of the session."""
+        if self.oi is None or not session_open or ts < session_open:
+            return
+        bucket = session_open + int((ts - session_open) // 300) * 300
+        if self.oi_bars and self.oi_bars[-1][0] == bucket:
+            self.oi_bars[-1] = (bucket, self.oi)
+        elif not self.oi_bars or self.oi_bars[-1][0] < bucket:
+            self.oi_bars.append((bucket, self.oi))
 
     def to_input(self) -> StockInput:
         p = self.builder.partial
@@ -75,6 +87,7 @@ class Store:
         from .feeds.budget import RateBudget
         self.budget = RateBudget()             # this board's share of Upstox's per-user rate limits
         self.market_cache: tuple[int, dict] | None = None
+        self.positioning_cache: tuple[int, dict] | None = None
         self._fresh_indices()
 
     @property
@@ -95,7 +108,7 @@ class Store:
             self.session_open = session_open_epoch(session_date)
             self._fresh_indices()
             self.analyses = {}
-            self.market_cache = None
+            self.market_cache = self.positioning_cache = None
             self._prev_ranks, self._last_ranks, self._rank_minute = {}, {}, None
 
     def new_stock(self, symbol: str, sector: str, **kw) -> StockState:
@@ -130,6 +143,7 @@ class Store:
                 st.builder = BarBuilder(self.session_open)
                 st.ltp = st.day_open = st.vwap = st.volume = None
                 st.book_buy = st.book_sell = None
+                st.oi_bars = []
             for ix in self.indices.values():
                 bars = ix.bars()
                 if bars and ix.ltp:

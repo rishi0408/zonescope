@@ -10,11 +10,13 @@ from __future__ import annotations
 import math
 import random
 import time
+import zlib
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from ..market_time import IST, OPEN, SESSION_MINUTES, at, epoch, previous_trading_day
 from ..models import Bar
+from .. import options_math as om
 from ..universe import demo_universe
 from . import demo_market
 
@@ -136,6 +138,7 @@ class DemoFeed:
         self.index_day: _Day | None = None
         self.index_days: dict[str, _Day] = {}
         self._meta = None
+        self._carry = 0.0
         self.session_min = 0.0
         self._now = at(self.session_date, OPEN)
 
@@ -179,7 +182,7 @@ class DemoFeed:
         session_open = store.session_open
         market = rng.gauss(0, 0.35)
         universe = demo_universe()
-        sector_f = {sec: rng.gauss(0, 0.35) for sec in {s for _, s in universe}}
+        sector_f = {sec: rng.gauss(0, 0.35) for sec in sorted({s for _, s in universe})}   # sorted: same market every run
         self.days = {}
         for sym, sec in universe:
             price = round(math.exp(rng.uniform(math.log(90), math.log(5500))), 1)
@@ -227,6 +230,8 @@ class DemoFeed:
         days["VIX"] = _Day(vix, _aggregate(vix, session_open), [], [])
         self.index_days = days
         self._meta = None
+        # Stock futures trade at a premium for the days left to the monthly expiry.
+        self._carry = (demo_market.demo_expiries(self.session_date)[1][0] - self.session_date).days / 365
         with store.lock:
             for iid, day in days.items():
                 ix = store.indices[iid]
@@ -278,8 +283,16 @@ class DemoFeed:
                 st.day_open = mins[0][0]
                 vol = day.cum_v[n_full]
                 st.vwap = day.cum_pv[n_full] / vol if vol > 0 else ltp
-                st.oi = float(int(day.prev_oi * (1 + day.oi_trend * m / SESSION_MINUTES
-                                                 + 0.004 * math.sin(m / 17 + day.oi_phase))))
+                oi_at = lambda mm, d=day: float(int(d.prev_oi * (1 + d.oi_trend * mm / SESSION_MINUTES
+                                                                 + 0.004 * math.sin(mm / 17 + d.oi_phase))))
+                st.oi = oi_at(m)
+                n_bars = closed_n + (1 if n_full < SESSION_MINUTES else 0)
+                if len(st.oi_bars) == n_bars and n_bars:
+                    st.oi_bars[-1] = (st.oi_bars[-1][0], st.oi)
+                else:
+                    st.oi_bars = [(store.session_open + i * 300, oi_at(min((i + 1) * 5, m))) for i in range(n_bars)]
+                tilt = ((zlib.crc32(sym.encode()) % 200) - 100) / 1e5
+                st.fut_ltp = round(round(ltp * math.exp(om.RATE * self._carry) * (1 + tilt) / 0.05) * 0.05, 2)
                 move = (ltp / st.day_open - 1) / max(day.adr, 1e-6)
                 ratio = 0.5 + 0.12 * math.tanh(move) + 0.06 * math.sin(m / 7 + day.oi_phase)
                 st.book_buy = float(int(1e5 * ratio))
@@ -315,20 +328,40 @@ class DemoFeed:
             self._meta = demo_market.build_meta(self.session_date, prices)
         return self._meta
 
-    def fetch_chain(self, symbol: str, key: str, expiry: str) -> list:
-        from datetime import date as _date
+    def _chain_inputs(self, symbol: str):
+        """(spot now, at-the-money volatility, is it an index, its 5-minute (time, close) so far)."""
         store = self.store
         with store.lock:
             if symbol in store.indices:
-                spot = store.indices[symbol].ltp
+                ix = store.indices[symbol]
                 vix = store.indices["VIX"].ltp or 14.0
-                vol = vix / 100 * demo_market.INDEX_IV_SCALE.get(symbol, 1.0)
-                is_index = True
-            else:
-                st = store.stocks.get(symbol)
-                spot = st.ltp if st else None
-                adr = self.days[symbol].adr if symbol in self.days else 0.02
-                vol = max(0.15, min(0.9, adr * math.sqrt(252) / 1.6))
-                is_index = False
+                return (ix.ltp, vix / 100 * demo_market.INDEX_IV_SCALE.get(symbol, 1.0), True,
+                        [(b.t, b.c) for b in ix.bars()])
+            st = store.stocks.get(symbol)
+            adr = self.days[symbol].adr if symbol in self.days else 0.02
+            bars = (list(st.builder.closed) + ([st.builder.partial] if st.builder.partial else [])) if st else []
+            return (st.ltp if st else None, max(0.15, min(0.9, adr * math.sqrt(252) / 1.6)), False,
+                    [(b.t, b.c) for b in bars])
+
+    def fetch_chain(self, symbol: str, key: str, expiry: str) -> list:
+        from datetime import date as _date
+        spot, vol, is_index, _ = self._chain_inputs(symbol)
         return demo_market.chain_rows(symbol, spot, vol, self.now(), _date.fromisoformat(expiry),
                                       self.s.demo_seed, self.loop or 0, self.session_min, is_index)
+
+    def fetch_option_bars(self, key: str, sd) -> list:
+        """Simulated 5-minute candles for one demo contract (key DEMO|SYMBOL|EXPIRY|STRIKE|CE/PE)."""
+        from datetime import date as _date
+        try:
+            _, symbol, exp, strike, right = key.split("|")
+            expiry, k = _date.fromisoformat(exp), float(strike)
+        except ValueError:
+            return []
+        spot, vol, is_index, under = self._chain_inputs(symbol)
+        rows = demo_market.chain_rows(symbol, spot, vol, self.now(), expiry, self.s.demo_seed,
+                                      self.loop or 0, self.session_min, is_index)
+        side = "call_options" if right == "CE" else "put_options"
+        row = next((r for r in rows if abs(r["strike_price"] - k) < 1e-6), None)
+        md = row[side]["market_data"] if row else {"oi": 0.0, "prev_oi": 0.0}
+        return demo_market.option_path(key, k, right == "CE", expiry, under, vol, md["oi"], md["prev_oi"],
+                                       self.s.demo_seed, self.loop or 0)

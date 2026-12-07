@@ -332,6 +332,22 @@ class UpstoxFeed:
             budget.penalize("chain")
             raise
 
+    def fetch_option_bars(self, key: str, sd: date) -> list[tuple[int, float, float, float]]:
+        """One option contract's 5-minute (time, close, volume, open interest) in session sd."""
+        client = self.client
+        if client is None:
+            raise UpstoxError("not connected yet")
+        if sd == self.now().date():
+            rows = self._candle(client.intraday, key, 5)
+        else:
+            rows = self._candle(client.historical, key, "minutes", 5, sd, sd)
+            if not any(d == sd for d, _, _ in parse_candles(rows)):
+                # Upstox publishes a finished session's 5-minute candles hours after the close;
+                # its 30-minute candles come first, so use those until then.
+                rows = self._candle(client.historical, key, "minutes", 30, sd, sd)
+        end = session_open_epoch(sd) + SESSION_MINUTES * 60
+        return [(b.t, b.c, b.v, float(oi or 0)) for d, b, oi in parse_candles(rows) if d == sd and b.t < end]
+
     # -------------------------------------------------------------- quotes
 
     def poll_quotes(self, client) -> None:
@@ -384,6 +400,10 @@ class UpstoxFeed:
                 if kind == "fut":
                     if v.get("oi"):
                         st.oi = float(v["oi"])
+                        if live:
+                            st.record_oi(now.timestamp(), store.session_open)
+                    if ltp and accept:
+                        st.fut_ltp = float(ltp)
                     continue
                 if not ltp or not accept:
                     continue

@@ -49,7 +49,7 @@ def parse_chain(rows: list[dict]) -> tuple[float, list[dict]]:
         for name, src in (("ce", r.get("call_options") or {}), ("pe", r.get("put_options") or {})):
             md, gk = src.get("market_data") or {}, src.get("option_greeks") or {}
             side[name] = {
-                "ltp": _num(md.get("ltp")), "oi": _num(md.get("oi")), "prev_oi": _num(md.get("prev_oi")),
+                "key": src.get("instrument_key"), "ltp": _num(md.get("ltp")), "oi": _num(md.get("oi")), "prev_oi": _num(md.get("prev_oi")),
                 "volume": _num(md.get("volume")), "bid": _num(md.get("bid_price")), "ask": _num(md.get("ask_price")),
                 "iv": _num(gk.get("iv")), "delta": _num(gk.get("delta")), "theta": _num(gk.get("theta")),
                 "gamma": _num(gk.get("gamma")), "vega": _num(gk.get("vega")),

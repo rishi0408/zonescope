@@ -1,7 +1,8 @@
 # ZoneScope
 
-A live NSE F&O toolkit: a whole-market overview with option-implied ranges, and an
-order-block and liquidity board. It ranks every F&O stock by clean intraday strength every
+A live NSE F&O toolkit: a whole-market overview with option-implied ranges, option
+chains, strike OI and straddle charts, futures positioning, and an order-block and
+liquidity board. It ranks every F&O stock by clean intraday strength every
 few seconds, shows the 20 strongest on each side, picks the best three per side, and draws
 each stock's order block, the level where the setup is wrong, and the liquidity ahead on a
 5-minute chart.
@@ -24,6 +25,21 @@ Pages, in the menu on the left (a menu button on phones):
   expiries and holiday.
 - **Calendar** (`#calendar`): this month and next with expiries (from the exchange's
   contract list) and NSE holidays.
+- **Option Chain** (`#chain/NIFTY`): any index or F&O stock and expiry. Spot, ATM IV, PCR,
+  max pain, call and put walls, the ATM straddle and the expected move; open interest (or
+  today's change in it) by strike as a bar chart; and the chain itself with OI, change in
+  OI, volume, IV and price, or delta, gamma, theta and vega. In-the-money cells are shaded,
+  the at-the-money strike is boxed and a line marks the spot price.
+- **Strike OI** (`#strikes/NIFTY`): the ATM straddle premium and its implied volatility
+  through the day (the ATM strike is picked again at every bar, so the line follows the
+  price), the underlying, calls against puts, and how open interest moved at each of the
+  nine strikes around the price. Built from each contract's own 5-minute candles, which
+  carry open interest.
+- **Futures** (`#futures`): every F&O stock's price change against its near-month futures
+  OI change, as a four-quadrant scatter (long build-up, short covering, short build-up, long
+  unwinding); counts of each, a sector table with a bullish-minus-bearish tilt, the biggest
+  movers of each kind, a sortable table with the futures basis and money added, and one
+  stock's price and OI through the day.
 - **Board**: market picture, the bullish and bearish boards, the selected stock's chart with
   its order blocks and levels, and sector flow.
 - **Funnel** (`#funnel`): every stock's move through the session as a line, flowing into
@@ -196,7 +212,12 @@ ZoneScope stays well under that: each board keeps its own count per API and uses
 80% of each limit, and after a "too many requests" reply it leaves that API alone for a
 minute. Option chains are fetched only while someone is looking at them (at most every 20
 seconds while the market is open), at most 6 per board; a broken or empty chain never
-replaces the last good one.
+replaces the last good one. Strike OI fetches 5-minute candles for the 18 contracts
+around the price (9 strikes, calls and puts) once after each 5-minute bar closes, for at
+most 2 underlyings per board, and only while someone has the page open. For a session
+that has closed, Upstox publishes the 5-minute option candles some hours later; until
+then ZoneScope uses its 30-minute candles and says so. Futures OI through the day is
+sampled from the quotes ZoneScope already polls, so it adds no calls.
 
 ## Live data with Kite Connect (paid)
 
@@ -248,6 +269,7 @@ other people, paid or not, needs an exchange data licence or an authorised data 
 app/
   engine.py        strength, swings, order blocks, levels, board (pure functions)
   market.py        Overview readings: Risk Dial, breadth, leaders, Money Map
+  positioning.py   Futures page: build-up per stock, sector totals and tilt
   options_math.py  Black-76 prices, greeks, implied volatility, PCR, max pain, implied range
   instruments.py   the day's instrument list, parsed once and shared (universe, indices, expiries)
   store.py         shared market state, runs the engine, builds snapshots
@@ -257,15 +279,18 @@ app/
   feeds/demo.py    synthetic market (stocks, five indices)
   feeds/demo_market.py  synthetic option chains and expiries for the demo
   feeds/chains.py  option chains per board: fetched on demand, cached, checked
+  feeds/strikes.py strike OI and the moving ATM straddle and IV from option candles, per board
   feeds/budget.py  per-board share of Upstox's rate limits
   feeds/upstox.py  Upstox quotes + candles (read-only Analytics Token)
   feeds/kite.py    Kite Connect history + KiteTicker
   server.py        FastAPI: page, /api/snapshot, /api/stock/{sym}, /api/market, /api/calendar,
-                   /api/options/expiries, /api/options/chain, /api/stream (SSE), logins
+                   /api/options/underlyings, /api/options/expiries, /api/options/chain,
+                   /api/options/strike-oi, /api/futures/positioning, /api/stream (SSE), logins
   boards.py        one board per data source; on the website, one per logged-in person
   upstox_login.py  Log in with Upstox (OAuth) for the website
 static/            index.html, css/, js/router.js (pages and menu), js/app.js (Board), js/funnel.js,
-                   js/chart.js (canvas chart), js/widgets.js (sparkline, treemap), js/views/ (Overview, Calendar)
+                   js/chart.js (canvas chart), js/widgets.js (sparkline, treemap, line charts),
+                   js/views/ (Overview, Calendar, Option Chain, Strike OI, Futures)
 tools/             set_upstox_token.py, set_kite_keys.py (hidden-input helpers that write .env)
 start.command      double-click launcher for macOS (sets up .venv on first run)
 start.bat          double-click launcher for Windows
@@ -288,9 +313,9 @@ Kite mode needs one more package: `.venv/bin/pip install -r requirements-kite.tx
 - Trading journal, saved settings per person, payments.
 - Holidays come from `app/data/holidays.json` (2026 so far); add each year when NSE publishes
   it. Muhurat and other special sessions are not handled.
-- Coming next: an option chain page, futures positioning, strike OI through the day,
-  straddle and IV charts, relative strength, screens, a stock page, a strategy payoff lab,
-  an IV scan, and lessons with a candle-reading drill.
+- Coming next: relative strength, screens, a stock page, a strategy payoff lab, an IV
+  scan, and lessons with a candle-reading drill.
+- Kite mode has no option chains (the F&O pages say so); use Upstox or the demo.
 - Prices are rounded to a 0.05 tick. NSE's price-band tick sizes are not modelled.
 - Sector labels come from a fixed map. New F&O entrants show as "Others" until added.
 

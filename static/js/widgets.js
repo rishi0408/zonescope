@@ -1,4 +1,4 @@
-/* Small drawing helpers shared by the pages: sparklines, a range bar and a squarified treemap. */
+/* Small drawing helpers shared by the pages: sparklines, a range bar, a squarified treemap and session line charts. */
 (function () {
   'use strict';
 
@@ -17,6 +17,7 @@
   /** "Tue 8 Dec" from an ISO date, read as an IST calendar day. */
   const dayFmt = new Intl.DateTimeFormat('en-IN', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata' });
   W.day = (iso) => dayFmt.format(new Date(iso + 'T12:00:00+05:30'));
+  W.dayOfEpoch = (t) => dayFmt.format(new Date(t * 1000));
   W.daysUntil = (iso, todayIso) => Math.round((Date.parse(iso + 'T00:00:00Z') - Date.parse(todayIso + 'T00:00:00Z')) / 86400000);
 
   /**
@@ -106,6 +107,137 @@
     }
     return out;
   };
+
+  // ---------------------------------------------------------------- line chart across the session
+  const SESSION = 375 * 60;
+  const hhmm = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false });
+  W.hhmm = (t) => hhmm.format(new Date(t * 1000));
+
+  /** About n round tick values covering lo..hi. */
+  W.ticks = function (lo, hi, n) {
+    if (!(hi > lo)) return [lo];
+    const raw = (hi - lo) / Math.max(1, n || 4);
+    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw) || raw;
+    const out = [];
+    for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-9; v += step) out.push(+v.toFixed(10));
+    return out;
+  };
+
+  /** Compact numbers: 1.2 Cr, 4.5 L, 12.3 K. */
+  W.compact = (v) => {
+    if (v == null || isNaN(v)) return '–';
+    const a = Math.abs(v), sgn = v < 0 ? '−' : '';
+    const n = (x, d) => String(+x.toFixed(d));       // no trailing zeros: 5 L, 40 L, 1.88 L
+    if (a >= 1e7) return sgn + n(a / 1e7, a >= 1e8 ? 1 : 2) + ' Cr';
+    if (a >= 1e5) return sgn + n(a / 1e5, a >= 1e6 ? 1 : 2) + ' L';
+    if (a >= 1e3) return sgn + n(a / 1e3, 1) + ' K';
+    return sgn + n(a, a < 10 ? 2 : 0);
+  };
+
+  /**
+   * Draw a session line chart into `el` (09:15–15:30 IST across the width).
+   * spec: { t0, h, series: [{ name, cls, pts: [[t, v], ...], axis: 'l'|'r', dash, fmt }],
+   *         fmtL, fmtR, mini, marks: [{ v, axis, cls, label }] }
+   * Hovering shows a crosshair and every series' value at that 5-minute bar.
+   */
+  W.lineChart = function (el, spec) {
+    const mini = !!spec.mini;
+    const w = Math.max(120, el.clientWidth || 600);
+    const h = spec.h || (mini ? 90 : 220);
+    const series = (spec.series || []).filter((s) => s.pts && s.pts.length);
+    const padL = mini ? 4 : 8, padT = mini ? 6 : 10, padB = mini ? 4 : 22;
+    const hasR = series.some((s) => s.axis === 'r');
+    const fmtL = spec.fmtL || W.compact, fmtR = spec.fmtR || W.compact;
+    const range = (axis) => {
+      let lo = Infinity, hi = -Infinity;
+      series.filter((s) => (s.axis || 'l') === axis).forEach((s) => s.pts.forEach((p) => {
+        if (p[1] != null) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
+      }));
+      (spec.marks || []).filter((m) => (m.axis || 'l') === axis).forEach((m) => { lo = Math.min(lo, m.v); hi = Math.max(hi, m.v); });
+      if (!isFinite(lo)) return null;
+      if (hi - lo < Math.abs(hi) * 1e-6 + 1e-9) { const d = Math.abs(hi) * 0.01 || 1; lo -= d; hi += d; }
+      const pad = (hi - lo) * 0.06;
+      return [lo - pad, hi + pad];
+    };
+    const rl = range('l'), rr = hasR ? range('r') : null;
+    const tl = rl && !mini ? W.ticks(rl[0], rl[1], 4) : [];
+    const tr = rr && !mini ? W.ticks(rr[0], rr[1], 4) : [];
+    const label = (f, v) => f(v);
+    const textW = (arr, f) => arr.reduce((m, v) => Math.max(m, String(label(f, v)).length), 0) * 6.4 + 10;
+    const padLeft = mini ? padL : Math.max(34, textW(tl, fmtL));
+    const padRight = mini ? 4 : (hasR ? Math.max(34, textW(tr, fmtR)) : 10);
+    const t0 = spec.t0 || (series[0] ? series[0].pts[0][0] : 0);
+    const iw = w - padLeft - padRight, ih = h - padT - padB;
+    const x = (t) => padLeft + Math.max(0, Math.min(1, (t - t0) / SESSION)) * iw;
+    const yOf = (r) => (v) => padT + (1 - (v - r[0]) / (r[1] - r[0])) * ih;
+    const yl = rl ? yOf(rl) : null, yr = rr ? yOf(rr) : null;
+    let g = '';
+    if (!mini) {
+      tl.forEach((v) => { const yy = yl(v).toFixed(1); g += `<line class="gl" x1="${padLeft}" x2="${w - padRight}" y1="${yy}" y2="${yy}"/><text class="ax" x="${padLeft - 6}" y="${yy}" dy="3.5" text-anchor="end">${label(fmtL, v)}</text>`; });
+      tr.forEach((v) => { const yy = yr(v).toFixed(1); g += `<text class="ax r" x="${w - padRight + 6}" y="${yy}" dy="3.5">${label(fmtR, v)}</text>`; });
+      const hours = iw < 420 ? [0, 105, 225, 345] : [0, 45, 105, 165, 225, 285, 345];   // 09:15, then on the hour
+      hours.forEach((m) => {
+        const xx = x(t0 + m * 60);
+        if (m > 0) g += `<line class="gv" x1="${xx.toFixed(1)}" x2="${xx.toFixed(1)}" y1="${padT}" y2="${padT + ih}"/>`;
+        g += `<text class="ax" x="${xx.toFixed(1)}" y="${h - 6}" text-anchor="${m === 0 ? 'start' : 'middle'}">${W.hhmm(t0 + m * 60)}</text>`;
+      });
+      g += `<line class="gv" x1="${(padLeft + iw).toFixed(1)}" x2="${(padLeft + iw).toFixed(1)}" y1="${padT}" y2="${padT + ih}"/>`;   // 15:30 close
+    }
+    (spec.marks || []).forEach((m) => {
+      const yf = (m.axis === 'r' ? yr : yl);
+      if (!yf) return;
+      const yy = yf(m.v).toFixed(1);
+      g += `<line class="mk ${m.cls || ''}" x1="${padLeft}" x2="${w - padRight}" y1="${yy}" y2="${yy}"/>` +
+        (m.label && !mini ? `<text class="ax mk-l" x="${padLeft + 4}" y="${yy}" dy="-3">${m.label}</text>` : '');
+    });
+    series.forEach((s) => {
+      const yf = s.axis === 'r' ? yr : yl;
+      const pts = s.pts.filter((p) => p[1] != null).map((p) => `${x(p[0]).toFixed(1)},${yf(p[1]).toFixed(1)}`).join(' ');
+      g += `<polyline class="ln ${s.cls || ''}${s.dash ? ' dash' : ''}" points="${pts}"/>`;
+    });
+    el.classList.add('lc');
+    el.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true">${g}` +
+      `<line class="xh" x1="0" x2="0" y1="${padT}" y2="${padT + ih}" visibility="hidden"/></svg>` +
+      (series.length ? '' : `<div class="lc-empty">${spec.empty || 'No data yet'}</div>`) +
+      (mini ? '' : '<div class="lc-read" hidden></div>');
+    el._lc = { spec, series, x, t0, iw, padLeft, w };
+    if (!el._lcBound && !mini) {
+      el._lcBound = true;
+      el.addEventListener('mousemove', (e) => {
+        const c = el._lc;
+        if (!c || !c.series.length) return;
+        const box = el.getBoundingClientRect();
+        const px = e.clientX - box.left;
+        const t = c.t0 + Math.max(0, Math.min(1, (px - c.padLeft) / c.iw)) * SESSION;
+        const near = (pts) => {
+          let best = null;
+          for (const p of pts) { if (p[0] <= t + 150) best = p; else break; }
+          return best;
+        };
+        const at = near(c.series[0].pts) || c.series[0].pts[0];
+        const xh = el.querySelector('.xh');
+        const xx = c.x(at[0]).toFixed(1);
+        xh.setAttribute('x1', xx); xh.setAttribute('x2', xx); xh.setAttribute('visibility', 'visible');
+        const rd = el.querySelector('.lc-read');
+        const extra = c.spec.readout ? c.spec.readout(at[0]) : '';
+        rd.innerHTML = `<b>${W.hhmm(at[0])}</b>` + c.series.map((s) => {
+          const p = near(s.pts);
+          const f = s.fmt || (s.axis === 'r' ? fmtRf(c.spec) : fmtLf(c.spec));
+          return `<span><i class="sw ${s.cls || ''}${s.dash ? ' dash' : ''}"></i>${s.name} <b>${p && p[1] != null ? f(p[1]) : '–'}</b></span>`;
+        }).join('') + extra;
+        rd.hidden = false;
+        const left = Math.min(Math.max(0, px + 12), c.w - rd.offsetWidth - 4);
+        rd.style.left = (px + 12 + rd.offsetWidth > c.w ? Math.max(0, px - rd.offsetWidth - 12) : left) + 'px';
+      });
+      el.addEventListener('mouseleave', () => {
+        const xh = el.querySelector('.xh'); if (xh) xh.setAttribute('visibility', 'hidden');
+        const rd = el.querySelector('.lc-read'); if (rd) rd.hidden = true;
+      });
+    }
+  };
+  const fmtLf = (spec) => spec.fmtL || W.compact;
+  const fmtRf = (spec) => spec.fmtR || W.compact;
 
   /** Background for a value on a diverging red–neutral–green scale, capped at ±cap. */
   W.heat = function (v, cap) {

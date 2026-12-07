@@ -350,3 +350,26 @@ def test_overnight_quotes_show_the_last_session_until_the_auction(tmp_path):
     reset = {"x": {"instrument_token": "NSE_INDEX|Nifty Bank", "last_price": 51000.0, "net_change": 0.0}}
     feed.apply_quotes(reset)                               # a quote already reset for the new day
     assert store.indices["BANKNIFTY"].ltp == 52000.0
+
+
+def test_option_candles_fall_back_to_30_minutes_for_a_closed_session(tmp_path):
+    """Upstox publishes a finished session's 5-minute option candles hours later; 30-minute ones come first."""
+    sat = datetime(2026, 12, 5, 11, 0, tzinfo=IST)
+    fri = date(2026, 12, 4)
+    _, store, feed, fake = make(tmp_path, now=sat)
+    feed.client = fake
+
+    def historical(key, unit, interval, to_date, from_date):
+        fake.calls.append(("historical", key, unit, interval))
+        if interval != 30:
+            return []
+        start = at(fri, OPEN)
+        rows = [[iso(start + timedelta(minutes=30 * i)), 10, 11, 9, 10.5 + i, 100, 5000 + i] for i in range(13)]
+        return list(reversed(rows))
+    fake.historical = historical
+    bars = feed.fetch_option_bars("NSE_FO|1", fri)
+    assert [c[3] for c in fake.calls if c[0] == "historical"] == [5, 30]
+    assert len(bars) == 13
+    t, close, vol, oi = bars[0]
+    assert (t, close, vol, oi) == (int(at(fri, OPEN).timestamp()), 10.5, 100, 5000.0)
+    assert bars[-1][0] - bars[0][0] == 12 * 1800

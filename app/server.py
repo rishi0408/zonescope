@@ -36,7 +36,7 @@ from .boards import Account, Board
 from .config import ROOT, Settings
 from .envfile import set_values
 from .feeds import make_feed
-from . import market
+from . import market, positioning
 from .feeds.chains import ChainUnavailable
 from .market_time import CLOSE, HOLIDAY_YEARS, HOLIDAYS, IST, at, is_trading_day, market_status, next_trading_day
 from .upstox_login import LoginError, exchange_code, login_url, revoke, token_expiry
@@ -326,6 +326,20 @@ def create_app(settings: Settings | None = None, feed=None, upstox_check=check_u
             raise HTTPException(400, "Bad symbol")
         return sym
 
+    @app.get("/api/options/underlyings")
+    def option_underlyings(request: Request):
+        board = board_for(request)
+        try:
+            names = board.chains.underlyings()
+        except ChainUnavailable as exc:
+            return {"available": False, "reason": str(exc), "indices": [], "stocks": []}
+        with board.store.lock:
+            stocks = [s for s in names if s in board.store.stocks]
+        order = ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50")
+        index = sorted((s for s in names if s not in set(stocks)), key=lambda s: (order.index(s) if s in order else 9, s))
+        return {"available": True, "indices": index, "stocks": stocks,
+                "simulated": board.chains.simulated}
+
     @app.get("/api/options/expiries")
     def option_expiries(request: Request, symbol: str):
         board, sym = board_for(request), _symbol(symbol)
@@ -343,13 +357,44 @@ def create_app(settings: Settings | None = None, feed=None, upstox_check=check_u
         if expiry and not _DATE.match(expiry):
             raise HTTPException(400, "Expiry must look like 2026-12-29")
         try:
-            return board.chains.chain(sym, expiry or None)
+            return {**board.chains.chain(sym, expiry or None), "live": market_status(board.feed.now())["live"]}
         except KeyError:
             raise HTTPException(404, f"No options on {sym}") from None
         except ValueError:
             raise HTTPException(400, f"{expiry} isn't a {sym} expiry that's trading") from None
         except ChainUnavailable as exc:
             return {"symbol": sym, "available": False, "reason": str(exc)}
+
+    @app.get("/api/options/strike-oi")
+    def option_strike_oi(request: Request, symbol: str, expiry: str = ""):
+        board, sym = board_for(request), _symbol(symbol)
+        if expiry and not _DATE.match(expiry):
+            raise HTTPException(400, "Expiry must look like 2026-12-29")
+        try:
+            return {**board.strikes.get(sym, expiry or None), "live": market_status(board.feed.now())["live"]}
+        except KeyError:
+            raise HTTPException(404, f"No options on {sym}") from None
+        except ValueError:
+            raise HTTPException(400, f"{expiry} isn't a {sym} expiry that's trading") from None
+        except ChainUnavailable as exc:
+            return {"symbol": sym, "state": "unavailable", "reason": str(exc)}
+
+    @app.get("/api/futures/positioning")
+    def futures_positioning(request: Request, sector: str = "", symbol: str = ""):
+        board = board_for(request)
+        store = board.store
+        out = dict(positioning.overview(store))
+        if sector:
+            out["rows"] = [r for r in out["rows"] if r["sector"] == sector]
+        if symbol:
+            sym = _symbol(symbol)
+            series = positioning.stock_series(store, sym)
+            if series is None:
+                raise HTTPException(404, f"{sym} isn't in the F&O list")
+            out["stock"] = series
+        out.update(sector=sector or None, simulated=store.s.mode == "demo",
+                   status=market_status(board.feed.now()), asof=int(board.feed.now().timestamp()))
+        return out
 
     @app.get("/api/stream")
     async def stream(request: Request):

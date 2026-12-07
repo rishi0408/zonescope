@@ -57,6 +57,10 @@ class StubUpstox:
         spot = SPOT[self.settings.upstox_access_token]
         return demo_market.chain_rows("NIFTY", spot, 0.13, NOW, datetime(2026, 12, 8).date(), 1, 0, 60, True)
 
+    def fetch_option_bars(self, key, sd):
+        """Every contract's single candle carries this person's spot as its OI, so mix-ups show."""
+        return [(self.store.session_open, 10.0, 1.0, SPOT[self.settings.upstox_access_token])]
+
 
 def factory(settings, store):
     return make_feed(settings, store) if settings.mode == "demo" else StubUpstox(settings, store)
@@ -250,3 +254,34 @@ def test_option_chains_and_market_pages_stay_per_person(tmp_path):
             assert "tok-asha" not in body and "AB1234" not in body
         boards = [acct.board for acct in site.app.state.accounts.values()]
         assert len({id(bd.chains) for bd in boards}) == 2
+
+
+def test_strike_oi_and_futures_pages_stay_per_person(tmp_path):
+    site = Site(tmp_path)
+    with site.client() as asha, site.client() as bimal, site.client() as visitor:
+        login(asha, "code-asha")
+        login(bimal, "code-bimal")
+
+        def ready(c):
+            for _ in range(50):
+                d = c.get("/api/options/strike-oi?symbol=NIFTY").json()
+                if d["state"] != "loading":
+                    return d
+                time.sleep(0.05)
+            return d
+        a, b, v = ready(asha), ready(bimal), ready(visitor)
+        assert a["state"] == b["state"] == v["state"] == "ready"
+        assert a["totals"][0][1:] == [9 * 24000.0, 9 * 24000.0] and not a["simulated"]
+        assert b["totals"][0][1:] == [9 * 26000.0, 9 * 26000.0] and not b["simulated"]
+        assert v["simulated"] and v["totals"][0][1] not in (9 * 24000.0, 9 * 26000.0)
+
+        pa, pv = asha.get("/api/futures/positioning").json(), visitor.get("/api/futures/positioning").json()
+        assert pa["simulated"] is False and pa["count"] == 0          # Asha's stub stock has no prices yet
+        assert pv["simulated"] is True and pv["count"] > 200
+        assert asha.get("/api/futures/positioning?symbol=RELIANCE").status_code == 404   # not on Asha's board
+        assert asha.get("/api/futures/positioning?symbol=ASHA").json()["stock"]["sym"] == "ASHA"
+        for path in ("/api/options/strike-oi?symbol=NIFTY", "/api/futures/positioning", "/api/options/underlyings"):
+            body = asha.get(path).text
+            assert "tok-asha" not in body and "AB1234" not in body
+        boards = [acct.board for acct in site.app.state.accounts.values()]
+        assert len({id(bd.strikes) for bd in boards}) == 2
