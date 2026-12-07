@@ -92,8 +92,18 @@ everyone else the demo.
 ### 2. Host it
 
 GitHub keeps the code, but it can't run Python, so the site needs a host that runs
-containers: Render, Railway, Fly.io, Google Cloud Run, or any small Linux server with
-Docker. The included `Dockerfile` works on all of them.
+containers.
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/rishi0408/zonescope)
+
+The button sets up ZoneScope on [Render](https://render.com) from `render.yaml`: the free
+plan in Singapore, redeploying after each push once the tests pass. The free plan sleeps
+after 15 minutes without visitors and takes about a minute to wake; switch `plan` to
+`starter` (always on) once other people log in. Then add the Upstox secrets below in the
+service's **Environment** tab.
+
+Other hosts work too (Railway, Fly.io, Google Cloud Run, or any small Linux server with
+Docker): the included `Dockerfile` runs on all of them.
 
 1. Point the host at your GitHub repository; it builds the `Dockerfile`.
 2. Add these as **secret environment variables** on the host (never commit them):
@@ -229,6 +239,7 @@ tools/             set_upstox_token.py, set_kite_keys.py (hidden-input helpers t
 start.command      double-click launcher for macOS (sets up .venv on first run)
 start.bat          double-click launcher for Windows
 Dockerfile         the website (SITE_MODE=public) for any container host
+render.yaml        Render settings for the website (free plan, Singapore)
 tests/             engine rules, bar building, Upstox and Kite feeds against fake clients, API, website logins
 ```
 

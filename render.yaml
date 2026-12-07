@@ -1,0 +1,21 @@
+# Render Blueprint: the ZoneScope website on Render (https://render.com).
+# New -> Blueprint -> pick this repository. Free plan to start; change `plan` to
+# `starter` for an always-on server once other people log in.
+#
+# Secrets are NOT stored here. Add them later in the service's Environment tab:
+#   UPSTOX_API_KEY, UPSTOX_API_SECRET, UPSTOX_REDIRECT_URI (and SHARE_PASSWORD if you want one)
+services:
+  - type: web
+    name: zonescope
+    runtime: docker
+    plan: free
+    region: singapore            # closest Render region to India and Upstox
+    healthCheckPath: /api/health
+    autoDeployTrigger: checksPass  # redeploy after each push, once GitHub's tests pass
+    envVars:
+      - key: SITE_MODE
+        value: public
+      - key: PORT
+        value: "10000"
+      - key: MAX_USERS
+        value: "10"
