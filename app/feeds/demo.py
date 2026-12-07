@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from ..market_time import IST, OPEN, SESSION_MINUTES, at, epoch, previous_trading_day
 from ..models import Bar
 from ..universe import demo_universe
+from . import demo_market
 
 HOLD_MINUTES = 20     # session minutes the closing board stays up before the replay restarts
 
@@ -101,8 +102,23 @@ def _gen_daily(rng: random.Random, price: float, adr: float, session_date: date,
     return out
 
 
+def _vix_minutes(rng: random.Random, v0: float, nifty: list[tuple]) -> list[tuple]:
+    """India VIX for the demo: moves against NIFTY's minute returns and drifts back to its mean."""
+    out, v, prev = [], v0 * (1 + rng.gauss(0, 0.02)), nifty[0][0]
+    for o, _, _, c, _ in nifty:
+        r = c / prev - 1 if prev else 0.0
+        prev = c
+        start = v
+        v = v * math.exp(-7.0 * r + rng.gauss(0, 0.0015)) + 0.01 * (v0 - v)
+        v = max(9.0, min(32.0, v))
+        hi, lo = max(start, v) * (1 + abs(rng.gauss(0, 0.0008))), min(start, v) * (1 - abs(rng.gauss(0, 0.0008)))
+        out.append((round(start, 2), round(hi, 2), round(lo, 2), round(v, 2), 0.0))
+    return out
+
+
 class DemoFeed:
     mode = "demo"
+    chain_simulated = True
 
     def __init__(self, settings, store):
         self.s = settings
@@ -118,6 +134,8 @@ class DemoFeed:
         self.loop: int | None = None
         self.days: dict[str, _Day] = {}
         self.index_day: _Day | None = None
+        self.index_days: dict[str, _Day] = {}
+        self._meta = None
         self.session_min = 0.0
         self._now = at(self.session_date, OPEN)
 
@@ -191,9 +209,31 @@ class DemoFeed:
         # NIFTY 50 reference
         idx_prev = round(rng.uniform(23000, 27000), 2)
         idx_min = _gen_minutes(rng, idx_prev * (1 + rng.gauss(0, 0.002)), 0.009, market, False, 1.0)
-        self.index_day = _Day(idx_min, [], [], [])
+        self.index_day = _Day(idx_min, _aggregate(idx_min, session_open), [], [])
+        # The other indices and India VIX, from their own random stream so the stocks above
+        # stay exactly as they were for a given seed.
+        r2 = random.Random(self.s.demo_seed * 1000 + loop + 500_000)
+        prev = {"NIFTY": idx_prev, "BANKNIFTY": round(r2.uniform(48000, 57000), 2),
+                "FINNIFTY": round(r2.uniform(22000, 27000), 2), "MIDCPNIFTY": round(r2.uniform(11000, 13800), 2),
+                "VIX": round(r2.uniform(11, 20), 2)}
+        drift = {"BANKNIFTY": 0.7 * market + 0.6 * sector_f.get("Banks", 0.0),
+                 "FINNIFTY": 0.7 * market + 0.6 * sector_f.get("Financials", 0.0),
+                 "MIDCPNIFTY": 0.9 * market + r2.gauss(0, 0.3)}
+        days = {"NIFTY": self.index_day}
+        for iid, d in drift.items():
+            mins = _gen_minutes(r2, prev[iid] * (1 + r2.gauss(0, 0.002)), 0.011, d, False, 1.0)
+            days[iid] = _Day(mins, _aggregate(mins, session_open), [], [])
+        vix = _vix_minutes(r2, prev["VIX"], idx_min)
+        days["VIX"] = _Day(vix, _aggregate(vix, session_open), [], [])
+        self.index_days = days
+        self._meta = None
         with store.lock:
-            store.index.prev_close = idx_prev
+            for iid, day in days.items():
+                ix = store.indices[iid]
+                ix.prev_close = prev[iid]
+                ix.daily = _gen_daily(r2, prev[iid], 0.055 if iid == "VIX" else 0.011, self.session_date)
+                last = ix.daily[-1]
+                last.c, last.h, last.l = prev[iid], max(last.h, prev[iid]), min(last.l, prev[iid])
 
     # -------------------------------------------------------------- reveal up to "now"
 
@@ -244,6 +284,51 @@ class DemoFeed:
                 ratio = 0.5 + 0.12 * math.tanh(move) + 0.06 * math.sin(m / 7 + day.oi_phase)
                 st.book_buy = float(int(1e5 * ratio))
                 st.book_sell = float(int(1e5 * (1 - ratio)))
-            if self.index_day:
-                im = self.index_day.minutes
-                store.index.ltp = im[n_full][3] if n_full < SESSION_MINUTES else im[-1][3]
+                st.volume = day.cum_v[n_full] + (mins[n_full][4] * f if n_full < SESSION_MINUTES else 0.0)
+            closed_n = n_full // 5
+            for iid, day in self.index_days.items():
+                ix = store.indices.get(iid)
+                if ix is None:
+                    continue
+                im = day.minutes
+                if n_full < SESSION_MINUTES:
+                    price, hi, lo = self._within_minute(im[n_full], f)
+                    done = im[closed_n * 5:n_full]
+                    partial = Bar(store.session_open + closed_n * 300, done[0][0] if done else im[n_full][0],
+                                  max([x[1] for x in done] + [hi]), min([x[2] for x in done] + [lo]), price, 0.0)
+                else:
+                    price, partial = im[-1][3], None
+                seen = im[:n_full] or im[:1]
+                ix.ltp = price
+                ix.day_open = im[0][0]
+                ix.day_high = max([x[1] for x in seen] + [price])
+                ix.day_low = min([x[2] for x in seen] + [price])
+                ix.builder.closed = day.bars5[:closed_n]
+                ix.builder.partial = partial
+
+    # -------------------------------------------------------------- option chains (chains.py calls these)
+
+    def options_meta(self):
+        if self._meta is None:
+            with self.store.lock:
+                prices = {s: st.prev_close for s, st in self.store.stocks.items() if st.prev_close}
+            self._meta = demo_market.build_meta(self.session_date, prices)
+        return self._meta
+
+    def fetch_chain(self, symbol: str, key: str, expiry: str) -> list:
+        from datetime import date as _date
+        store = self.store
+        with store.lock:
+            if symbol in store.indices:
+                spot = store.indices[symbol].ltp
+                vix = store.indices["VIX"].ltp or 14.0
+                vol = vix / 100 * demo_market.INDEX_IV_SCALE.get(symbol, 1.0)
+                is_index = True
+            else:
+                st = store.stocks.get(symbol)
+                spot = st.ltp if st else None
+                adr = self.days[symbol].adr if symbol in self.days else 0.02
+                vol = max(0.15, min(0.9, adr * math.sqrt(252) / 1.6))
+                is_index = False
+        return demo_market.chain_rows(symbol, spot, vol, self.now(), _date.fromisoformat(expiry),
+                                      self.s.demo_seed, self.loop or 0, self.session_min, is_index)

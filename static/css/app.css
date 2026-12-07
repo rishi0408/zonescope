@@ -240,12 +240,8 @@ button, input { font: inherit; color: inherit; }
 }
 
 /* ================================================================ views */
-.views { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--line); }
-.views a { padding: 5px 12px; border-radius: 7px; font-size: 13px; font-weight: 650; color: var(--muted); text-decoration: none; }
-.views a:hover { color: var(--text); }
-.views a.on { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.18); }
-body.view-funnel .picture, body.view-funnel .grid, body.view-funnel .sectors { display: none; }
-body:not(.view-funnel) .funnel { display: none; }
+.view:not(.on) { display: none !important; }
+.view-group.on { display: contents; }
 
 /* ================================================================ funnel */
 .funnel { padding: 12px 14px 10px; }
@@ -365,7 +361,6 @@ body:not(.view-funnel) .funnel { display: none; }
   .fn-links { display: none; }
 }
 @media (max-width: 720px) {
-  .views { order: 5; }
   .fn-body { grid-template-columns: minmax(0, 1fr); }
   .fn-cards, .fn-tiers { grid-column: 1; }
   .fn-flow { grid-template-columns: 1fr; height: auto; }

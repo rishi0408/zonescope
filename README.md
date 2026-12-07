@@ -1,17 +1,29 @@
 # ZoneScope
 
-A live order-block and liquidity board for NSE F&O stocks. It ranks every F&O stock by
-clean intraday strength every few seconds, shows the 20 strongest on each side, picks the
-best three per side, and draws each stock's order block, the level where the setup is
-wrong, and the liquidity ahead on a 5-minute chart.
+A live NSE F&O toolkit: a whole-market overview with option-implied ranges, and an
+order-block and liquidity board. It ranks every F&O stock by clean intraday strength every
+few seconds, shows the 20 strongest on each side, picks the best three per side, and draws
+each stock's order block, the level where the setup is wrong, and the liquidity ahead on a
+5-minute chart.
 
 Read-only: it never places, changes or cancels orders.
 
 **Live demo:** https://zonescope-2hsj.onrender.com (synthetic market replay; the free server
 sleeps when idle, so the first visit can take about a minute).
 
-Two views, switched at the top of the page:
+Pages, in the menu on the left (a menu button on phones):
 
+- **Overview** (`#overview`, the home page): NIFTY 50, NIFTY BANK, FIN NIFTY, MIDCAP SELECT
+  and India VIX with a 5-minute sparkline and day range; the **Risk Dial**, a 0–100 reading
+  of how hard traders are leaning into risk (advancing stocks, stocks above VWAP, NIFTY's
+  move against its usual range, the VIX change and bullish futures build-up, each shown);
+  breadth; the **Implied range** for NIFTY and BANK NIFTY from their option chains (forward,
+  ATM IV, straddle, today's and to-expiry ±1 standard deviation, PCR, max pain, call and
+  put walls); the **Money Map**, a treemap of sectors and stocks sized by turnover and
+  coloured by price or futures OI change; top gainers, losers and most traded; and the next
+  expiries and holiday.
+- **Calendar** (`#calendar`): this month and next with expiries (from the exchange's
+  contract list) and NSE holidays.
 - **Board**: market picture, the bullish and bearish boards, the selected stock's chart with
   its order blocks and levels, and sector flow.
 - **Funnel** (`#funnel`): every stock's move through the session as a line, flowing into
@@ -173,12 +185,18 @@ login.
    switches to live data without a restart. Later starts reconnect by themselves.
 
 On first start of the day it downloads Upstox's public instrument list (about 2 MB) and
-picks every stock with NSE futures, then loads daily candles, futures OI and today's
-5-minute candles at 5 requests/s. That takes about 2 minutes for ~218 stocks, and the board
+picks every stock with NSE futures, the five indices and every option underlying's
+expiries and lot size (parsed once per day and shared by every board on the website, since
+it holds no one's data), then loads daily candles, futures OI and today's 5-minute candles
+at 5 requests/s. That takes about 2 minutes for ~218 stocks, and the board
 fills in as stocks load. Daily data is cached per session, so restarts are faster.
 While the market is open it polls quotes every 5 seconds and refreshes the exchange's
 5-minute candles after each close. Each Upstox API allows 2,000 calls per 30 minutes, and
-ZoneScope stays well under that.
+ZoneScope stays well under that: each board keeps its own count per API and uses at most
+80% of each limit, and after a "too many requests" reply it leaves that API alone for a
+minute. Option chains are fetched only while someone is looking at them (at most every 20
+seconds while the market is open), at most 6 per board; a broken or empty chain never
+replaces the last good one.
 
 ## Live data with Kite Connect (paid)
 
@@ -229,17 +247,25 @@ other people, paid or not, needs an exchange data licence or an authorised data 
 ```
 app/
   engine.py        strength, swings, order blocks, levels, board (pure functions)
+  market.py        Overview readings: Risk Dial, breadth, leaders, Money Map
+  options_math.py  Black-76 prices, greeks, implied volatility, PCR, max pain, implied range
+  instruments.py   the day's instrument list, parsed once and shared (universe, indices, expiries)
   store.py         shared market state, runs the engine, builds snapshots
   bars.py          5-minute bars from ticks, merged with downloaded history
-  market_time.py   IST session clock, 2026 NSE holidays
+  market_time.py   IST session clock and NSE holidays (data/holidays.json)
   universe.py      sector map (unknown symbols show as Others)
-  feeds/demo.py    synthetic market
+  feeds/demo.py    synthetic market (stocks, five indices)
+  feeds/demo_market.py  synthetic option chains and expiries for the demo
+  feeds/chains.py  option chains per board: fetched on demand, cached, checked
+  feeds/budget.py  per-board share of Upstox's rate limits
   feeds/upstox.py  Upstox quotes + candles (read-only Analytics Token)
   feeds/kite.py    Kite Connect history + KiteTicker
-  server.py        FastAPI: page, /api/snapshot, /api/stock/{sym}, /api/stream (SSE), logins
+  server.py        FastAPI: page, /api/snapshot, /api/stock/{sym}, /api/market, /api/calendar,
+                   /api/options/expiries, /api/options/chain, /api/stream (SSE), logins
   boards.py        one board per data source; on the website, one per logged-in person
   upstox_login.py  Log in with Upstox (OAuth) for the website
-static/            index.html, css/app.css, js/app.js, js/funnel.js, js/chart.js (canvas chart, no dependencies)
+static/            index.html, css/, js/router.js (pages and menu), js/app.js (Board), js/funnel.js,
+                   js/chart.js (canvas chart), js/widgets.js (sparkline, treemap), js/views/ (Overview, Calendar)
 tools/             set_upstox_token.py, set_kite_keys.py (hidden-input helpers that write .env)
 start.command      double-click launcher for macOS (sets up .venv on first run)
 start.bat          double-click launcher for Windows
@@ -260,7 +286,11 @@ Kite mode needs one more package: `.venv/bin/pip install -r requirements-kite.tx
 ## Not built yet
 
 - Trading journal, saved settings per person, payments.
-- Holidays are hard-coded for 2026. Muhurat and other special sessions are not handled.
+- Holidays come from `app/data/holidays.json` (2026 so far); add each year when NSE publishes
+  it. Muhurat and other special sessions are not handled.
+- Coming next: an option chain page, futures positioning, strike OI through the day,
+  straddle and IV charts, relative strength, screens, a stock page, a strategy payoff lab,
+  an IV scan, and lessons with a candle-reading drill.
 - Prices are rounded to a 0.05 tick. NSE's price-band tick sizes are not modelled.
 - Sector labels come from a fixed map. New F&O entrants show as "Others" until added.
 

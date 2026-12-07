@@ -11,7 +11,7 @@ from . import engine
 from .bars import BarBuilder
 from .config import Settings
 from .market_time import IST, at, OPEN, session_open_epoch
-from .models import Bar, IndexState, Meta, Note, StockInput
+from .models import INDICES, Bar, IndexState, Meta, Note, StockInput
 
 log = logging.getLogger("zonescope.store")
 
@@ -34,6 +34,7 @@ class StockState:
     prev_oi: float | None = None
     book_buy: float | None = None
     book_sell: float | None = None
+    volume: float | None = None          # shares traded so far today
 
     def to_input(self) -> StockInput:
         p = self.builder.partial
@@ -43,6 +44,7 @@ class StockState:
             ltp=self.ltp, day_open=self.day_open, prev_close=self.prev_close,
             prev_high=self.prev_high, prev_low=self.prev_low, vwap=self.vwap,
             oi=self.oi, prev_oi=self.prev_oi, book_buy=self.book_buy, book_sell=self.book_sell,
+            volume=self.volume,
         )
 
 
@@ -58,7 +60,7 @@ class Store:
         self.s = settings
         self.lock = threading.RLock()
         self.stocks: dict[str, StockState] = {}
-        self.index = IndexState()
+        self.indices: dict[str, IndexState] = {}
         self.meta = Meta()
         self.session_date: date | None = None
         self.session_open: int = 0
@@ -70,16 +72,30 @@ class Store:
         self._last_ranks: dict = {}
         self._rank_minute: int | None = None
         self._board_cfg = engine.BoardSettings(settings.board_size, settings.picks, settings.sector_cap)
+        from .feeds.budget import RateBudget
+        self.budget = RateBudget()             # this board's share of Upstox's per-user rate limits
+        self.market_cache: tuple[int, dict] | None = None
+        self._fresh_indices()
+
+    @property
+    def index(self) -> IndexState:
+        """NIFTY 50: the header's reference index."""
+        return self.indices["NIFTY"]
+
+    def _fresh_indices(self) -> None:
+        self.indices = {iid: IndexState(name=name, id=iid, builder=BarBuilder(self.session_open))
+                        for iid, (name, _, _) in INDICES.items()}
 
     # ------------------------------------------------------------ writers (feeds)
 
     def reset(self, session_date: date) -> None:
         with self.lock:
             self.stocks.clear()
-            self.index = IndexState()
             self.session_date = session_date
             self.session_open = session_open_epoch(session_date)
+            self._fresh_indices()
             self.analyses = {}
+            self.market_cache = None
             self._prev_ranks, self._last_ranks, self._rank_minute = {}, {}, None
 
     def new_stock(self, symbol: str, sector: str, **kw) -> StockState:
@@ -112,10 +128,17 @@ class Store:
                 if st.oi:
                     st.prev_oi = st.oi
                 st.builder = BarBuilder(self.session_open)
-                st.ltp = st.day_open = st.vwap = None
+                st.ltp = st.day_open = st.vwap = st.volume = None
                 st.book_buy = st.book_sell = None
-            if self.index.ltp:
-                self.index.prev_close = self.index.ltp
+            for ix in self.indices.values():
+                bars = ix.bars()
+                if bars and ix.ltp:
+                    day = Bar(old_open, bars[0].o, max(b.h for b in bars), min(b.l for b in bars), ix.ltp, 0)
+                    ix.daily = (ix.daily + [day])[-80:]
+                if ix.ltp:
+                    ix.prev_close = ix.ltp
+                ix.day_open = ix.day_high = ix.day_low = None
+                ix.builder = BarBuilder(self.session_open)
             self._prev_ranks, self._last_ranks, self._rank_minute = {}, {}, None
 
     # ------------------------------------------------------------ readers (server)
@@ -130,6 +153,7 @@ class Store:
             session_open = self.session_open
             session_date = self.session_date
             index = self.index.as_dict()
+            indices = [ix.summary() for ix in self.indices.values() if ix.ltp]
             meta = {
                 "loading": {"done": self.meta.loading_done, "total": self.meta.loading_total},
                 "notes": [{"text": n.text, "login": n.login} for n in self.meta.notes],
@@ -153,6 +177,7 @@ class Store:
             "session_date": session_date.isoformat() if session_date else None,
             "warming_up": session_open > 0 and now.timestamp() < session_open + 300 and status.get("live", False),
             "index": index,
+            "indices": indices,
             "settings": {"board_size": self.s.board_size, "picks": self.s.picks, "sector_cap": self.s.sector_cap},
             **meta,
             **board,
@@ -186,3 +211,14 @@ class Store:
     def symbols(self) -> list[str]:
         with self.lock:
             return sorted(self.stocks)
+
+    def index_series(self) -> dict[str, dict]:
+        """Each index's summary plus today's 5-minute bars and its usual daily range."""
+        with self.lock:
+            out = {}
+            for iid, ix in self.indices.items():
+                d = ix.summary()
+                d["bars"] = [[b.t, round(b.c, 2)] for b in ix.bars()]
+                d["adr_pct"] = round(ix.adr_pct(), 3) if ix.adr_pct() else None
+                out[iid] = d
+            return out

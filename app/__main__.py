@@ -33,7 +33,7 @@ def main() -> None:
         print(f"  Up to {s.max_users} live boards at once; idle boards stop after {s.idle_minutes:g} minutes.")
         # Behind the host's HTTPS proxy: trust its X-Forwarded-* headers.
         uvicorn.run("app.server:app", host=s.host, port=s.port, log_level="warning",
-                    proxy_headers=True, forwarded_allow_ips="*")
+                    proxy_headers=True, forwarded_allow_ips="*", timeout_graceful_shutdown=3)
         return
     print(f"ZoneScope ({s.mode} mode)")
     print(f"  On this computer:  http://127.0.0.1:{s.port}")
@@ -46,7 +46,8 @@ def main() -> None:
         else:
             print("  No SHARE_PASSWORD set: anyone on this network can view the board.")
     print("  Stop with Ctrl+C or close this window.")
-    uvicorn.run("app.server:app", host=s.host, port=s.port, log_level="warning")
+    # Open live streams never end on their own, so don't wait more than a moment for them on Ctrl+C.
+    uvicorn.run("app.server:app", host=s.host, port=s.port, log_level="warning", timeout_graceful_shutdown=3)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,9 @@ import hmac
 import html
 import json
 import logging
+import os
 import re
+import sys
 import secrets
 import threading
 import time
@@ -34,7 +36,9 @@ from .boards import Account, Board
 from .config import ROOT, Settings
 from .envfile import set_values
 from .feeds import make_feed
-from .market_time import IST
+from . import market
+from .feeds.chains import ChainUnavailable
+from .market_time import CLOSE, HOLIDAY_YEARS, HOLIDAYS, IST, at, is_trading_day, market_status, next_trading_day
 from .upstox_login import LoginError, exchange_code, login_url, revoke, token_expiry
 
 log = logging.getLogger("zonescope.server")
@@ -251,7 +255,7 @@ def create_app(settings: Settings | None = None, feed=None, upstox_check=check_u
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "site": cur["settings"].site, "version": main.store.version}
+        return {"ok": True, "site": cur["settings"].site, "version": main.store.version, "rss_mb": _rss_mb()}
 
     @app.get("/api/snapshot")
     def snapshot(request: Request):
@@ -271,6 +275,81 @@ def create_app(settings: Settings | None = None, feed=None, upstox_check=check_u
         if d is None:
             raise HTTPException(404, f"Unknown symbol {symbol}")
         return d
+
+    # ------------------------------------------------------------ market-wide pages
+
+    @app.get("/api/market")
+    def market_overview(request: Request):
+        board = board_for(request)
+        snap = board.snapshot()
+        out = market.overview(board.store)
+        implied = {sym: board.chains.summary(sym) for sym in ("NIFTY", "BANKNIFTY")}
+        return {"asof": snap.get("asof"), "asof_label": snap.get("asof_label"), "status": snap.get("status"),
+                "simulated": board.settings.mode == "demo", "t0": board.store.session_open,
+                "indices": board.store.index_series(),
+                "implied": implied, **out}
+
+    @app.get("/api/calendar")
+    def calendar(request: Request):
+        board = board_for(request)
+        now = board.feed.now()
+        today = now.date()
+        years = {today.year, today.year + 1}
+        holidays = [{"date": d.isoformat(), "name": n, "past": d < today}
+                    for d, n in sorted(HOLIDAYS.items()) if d.year in years]
+        expiries, reason = {}, None
+        try:
+            meta = board.chains.meta()
+            for sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
+                u = meta.options.get(sym)
+                if u is not None:
+                    expiries[sym] = [{"date": e, "monthly": e in u.monthly} for e in board.chains.expiries(sym)[:6]]
+            stock = next((u for k, u in sorted(meta.options.items()) if k not in expiries and u.monthly), None)
+            if stock is not None:
+                after = now >= at(today, CLOSE)
+                expiries["STOCKS"] = [{"date": e, "monthly": True} for e in stock.monthly
+                                      if e > today.isoformat() or (e == today.isoformat() and not after)][:3]
+        except ChainUnavailable as exc:
+            reason = str(exc)
+        trading_today = is_trading_day(today) and now < at(today, CLOSE)
+        nxt = today if trading_today else next_trading_day(today)
+        return {"today": today.isoformat(), "status": market_status(now), "next_session": nxt.isoformat(),
+                "holiday_years": sorted(HOLIDAY_YEARS), "holidays": holidays, "expiries": expiries, "reason": reason,
+                "simulated": board.settings.mode == "demo"}
+
+    _SYM = re.compile(r"^[A-Z0-9&_-]{1,24}$")
+    _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+    def _symbol(symbol: str) -> str:
+        sym = symbol.strip().upper()
+        if not _SYM.match(sym):
+            raise HTTPException(400, "Bad symbol")
+        return sym
+
+    @app.get("/api/options/expiries")
+    def option_expiries(request: Request, symbol: str):
+        board, sym = board_for(request), _symbol(symbol)
+        try:
+            return {"symbol": sym, "available": True, "expiries": board.chains.expiries(sym),
+                    "simulated": board.chains.simulated}
+        except KeyError:
+            raise HTTPException(404, f"No options on {sym}") from None
+        except ChainUnavailable as exc:
+            return {"symbol": sym, "available": False, "reason": str(exc), "expiries": []}
+
+    @app.get("/api/options/chain")
+    def option_chain(request: Request, symbol: str, expiry: str = ""):
+        board, sym = board_for(request), _symbol(symbol)
+        if expiry and not _DATE.match(expiry):
+            raise HTTPException(400, "Expiry must look like 2026-12-29")
+        try:
+            return board.chains.chain(sym, expiry or None)
+        except KeyError:
+            raise HTTPException(404, f"No options on {sym}") from None
+        except ValueError:
+            raise HTTPException(400, f"{expiry} isn't a {sym} expiry that's trading") from None
+        except ChainUnavailable as exc:
+            return {"symbol": sym, "available": False, "reason": str(exc)}
 
     @app.get("/api/stream")
     async def stream(request: Request):
@@ -469,3 +548,18 @@ def create_app(settings: Settings | None = None, feed=None, upstox_check=check_u
 
 
 app = create_app()
+
+
+def _rss_mb() -> float | None:
+    """This process's memory in MB (Render's free plan allows 512)."""
+    try:
+        with open("/proc/self/statm") as f:
+            pages = int(f.read().split()[1])
+        return round(pages * os.sysconf("SC_PAGE_SIZE") / 1048576, 1)
+    except (OSError, ValueError, IndexError):
+        try:
+            import resource
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            return round(peak / (1048576 if sys.platform == "darwin" else 1024), 1)
+        except Exception:  # noqa: BLE001
+            return None

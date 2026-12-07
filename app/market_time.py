@@ -1,7 +1,9 @@
 """NSE session clock: IST, trading days, holidays and market status."""
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -13,24 +15,21 @@ OR_END = time(9, 30)          # first 15 minutes = opening range
 BAR_SECONDS = 300
 SESSION_MINUTES = 375
 
-# NSE equity trading holidays, 2026 (weekday closures only).
-HOLIDAYS: dict[date, str] = {
-    date(2026, 1, 26): "Republic Day",
-    date(2026, 3, 3): "Holi",
-    date(2026, 3, 26): "Shri Ram Navami",
-    date(2026, 3, 31): "Shri Mahavir Jayanti",
-    date(2026, 4, 3): "Good Friday",
-    date(2026, 4, 14): "Dr. Baba Saheb Ambedkar Jayanti",
-    date(2026, 5, 1): "Maharashtra Day",
-    date(2026, 5, 28): "Bakri Id",
-    date(2026, 6, 26): "Muharram",
-    date(2026, 9, 14): "Ganesh Chaturthi",
-    date(2026, 10, 2): "Mahatma Gandhi Jayanti",
-    date(2026, 10, 20): "Dussehra",
-    date(2026, 11, 10): "Diwali-Balipratipada",
-    date(2026, 11, 24): "Prakash Gurpurb Sri Guru Nanak Dev",
-    date(2026, 12, 25): "Christmas",
-}
+
+def _load_holidays() -> dict[date, str]:
+    """NSE trading holidays (weekday closures), from app/data/holidays.json."""
+    raw = json.loads((Path(__file__).parent / "data" / "holidays.json").read_text())
+    out: dict[date, str] = {}
+    for year, days in raw.items():
+        if year.startswith("_"):
+            continue
+        for d, name in days.items():
+            out[date.fromisoformat(d)] = name
+    return out
+
+
+HOLIDAYS: dict[date, str] = _load_holidays()
+HOLIDAY_YEARS: set[int] = {d.year for d in HOLIDAYS}
 
 
 def now_ist() -> datetime:
@@ -58,6 +57,18 @@ def previous_trading_day(d: date) -> date:
     while not is_trading_day(d):
         d -= timedelta(days=1)
     return d
+
+
+def next_trading_day(d: date) -> date:
+    d += timedelta(days=1)
+    while not is_trading_day(d):
+        d += timedelta(days=1)
+    return d
+
+
+def expiry_close(d: date) -> datetime:
+    """F&O contracts expire at the 15:30 close of their expiry day."""
+    return at(d, CLOSE)
 
 
 def session_date_for(now: datetime) -> date:

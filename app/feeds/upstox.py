@@ -9,8 +9,12 @@
   day open, VWAP, volume, OI). Those samples build the forming 5-minute bar. After
   each 5-minute close the exchange's own 5-minute candles replace the sampled bars:
   every time for the stocks on the board, and a third of the rest each time.
+* Indices: NIFTY 50, NIFTY BANK, FIN SERVICE, MID SELECT and INDIA VIX ride the same
+  quote calls; their candles are fetched like a stock's.
+* Option chains: only when someone opens a view that needs one (see chains.py).
 * Budget: each Upstox API allows 2,000 calls per 30 minutes. This uses about 720
-  quote calls and about 600 candle calls per 30 minutes while the market is open.
+  quote calls and about 650 candle calls per 30 minutes while the market is open, and
+  every call goes through the board's RateBudget (budget.py).
 
 It only ever sends GET requests. The Analytics Token cannot place or change orders.
 """
@@ -25,15 +29,18 @@ import shutil
 import threading
 import time
 from datetime import date, datetime, timedelta
+from datetime import time as dtime
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+from .. import instruments
 from ..market_time import (CLOSE, IST, OPEN, SESSION_MINUTES, at, is_trading_day, market_status,
                            session_date_for, session_open_epoch)
-from ..models import Bar
+from ..models import INDICES, Bar
 from ..store import bars_vwap
 from ..universe import sector_of
+from .chains import Busy
 
 log = logging.getLogger("zonescope.upstox")
 
@@ -105,6 +112,10 @@ class UpstoxClient:
                          f"{to_date.isoformat()}/{from_date.isoformat()}")
         return (data or {}).get("candles", [])
 
+    def option_chain(self, key: str, expiry: str) -> list:
+        data = self._get("/v2/option/chain", {"instrument_key": key, "expiry_date": expiry})
+        return data if isinstance(data, list) else []
+
 
 # ------------------------------------------------------------------ parsing
 
@@ -148,7 +159,7 @@ def prune_cache(folder, today: date, keep_days: int = 7) -> None:
         return
     cutoff = today - timedelta(days=keep_days)
     for p in folder.iterdir():
-        m = re.fullmatch(r"(?:universe-)?(\d{4}-\d{2}-\d{2})(?:\.json)?", p.name)
+        m = re.fullmatch(r"(?:universe-|instruments-)?(\d{4}-\d{2}-\d{2})(?:\.json)?", p.name)
         if not m:
             continue
         try:
@@ -163,6 +174,7 @@ def prune_cache(folder, today: date, keep_days: int = 7) -> None:
 
 class UpstoxFeed:
     mode = "upstox"
+    chain_simulated = False
 
     def __init__(self, settings, store, client_factory=None, clock=None):
         self.s = settings
@@ -171,6 +183,8 @@ class UpstoxFeed:
         self._clock = clock or (lambda: datetime.now(IST))
         self.keys: dict[str, tuple[str, str]] = {}      # instrument key -> (kind, symbol)
         self.universe: list[tuple[str, str, str]] = []
+        self.instr: instruments.Instruments | None = None
+        self.client = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._booted = False
@@ -218,6 +232,7 @@ class UpstoxFeed:
     def _run(self, stop: threading.Event) -> None:
         try:
             client = self._client_factory(self.s.upstox_access_token)
+            self.client = client
             if self.boot(client, stop):
                 self._loop(client, stop)
         except AuthError:
@@ -245,7 +260,9 @@ class UpstoxFeed:
             self.store.new_stock(sym, sector_of(sym), token=eq, fut_token=fut)
             keys[eq] = ("eq", sym)
             keys[fut] = ("fut", sym)
-        keys[INDEX_KEY] = ("index", "NIFTY 50")
+        index_keys = self.instr.index_keys if self.instr else {i: k for i, (_, k, _) in INDICES.items()}
+        for iid in INDICES:
+            keys[index_keys.get(iid) or INDICES[iid][1]] = ("index", iid)
         self.keys, self.universe = keys, universe
         self.poll_quotes(client)                   # also checks the token (401 -> AuthError)
         self.store.set_note(None)
@@ -265,6 +282,7 @@ class UpstoxFeed:
                     next_quote = ts + (self.s.upstox_quote_seconds if live else OFF_HOURS_QUOTES)
                 if live and ts >= next_bars:
                     self.refresh_bars(client, stop)
+                    self.refresh_index_bars(client, stop)
                     next_bars = self._next_bar_refresh()
                 elif not live:
                     next_bars = self._next_bar_refresh()
@@ -292,30 +310,52 @@ class UpstoxFeed:
         return self.s.cache_dir / "upstox"
 
     def _load_universe(self, client, today: date):
-        path = self._cache_dir() / f"universe-{today.isoformat()}.json"
-        if path.exists():
-            try:
-                return [tuple(x) for x in json.loads(path.read_text())]
-            except (ValueError, TypeError):
-                pass
-        universe = build_universe(client.instruments(), today)
-        if universe:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(universe))
-        return universe
+        path = self._cache_dir() / f"instruments-{today.isoformat()}.json"
+        self.instr = instruments.load(today, client.instruments, path)
+        return self.instr.universe
+
+    # -------------------------------------------------------------- option chains (chains.py calls these)
+
+    def options_meta(self):
+        return self.instr if self._booted else None
+
+    def fetch_chain(self, symbol: str, key: str, expiry: str) -> list:
+        client = self.client
+        if client is None:
+            raise UpstoxError("not connected yet")
+        budget = self.store.budget
+        if not budget.try_acquire("chain"):
+            raise Busy()
+        try:
+            return client.option_chain(key, expiry)
+        except RateLimited:
+            budget.penalize("chain")
+            raise
 
     # -------------------------------------------------------------- quotes
 
     def poll_quotes(self, client) -> None:
         keys = list(self.keys)
+        budget = self.store.budget
         for i in range(0, len(keys), QUOTE_BATCH):
-            self.apply_quotes(client.quotes(keys[i:i + QUOTE_BATCH]))
+            budget.acquire("quote", self._stop)
+            try:
+                data = client.quotes(keys[i:i + QUOTE_BATCH])
+            except RateLimited:
+                budget.penalize("quote")
+                raise
+            self.apply_quotes(data)
 
     def apply_quotes(self, data: dict) -> None:
         now = self.now()
         status = market_status(now)
         live = status["live"]
-        accept = status["state"] != "pre-open"   # before 09:15 the board shows yesterday
+        # Before 09:15 the board shows the last session. Until the 09:00 pre-open auction the
+        # quotes still hold that session's close (with its change), so they're used; during the
+        # auction they hold today's indicative prices, so they're ignored. A quote with no change
+        # at all may already have been reset for the new day, so it's skipped too.
+        settled = status["state"] != "pre-open"
+        before_auction = not settled and now.astimezone(IST).time() < PREOPEN_AUCTION
         store = self.store
         with store.lock:
             for v in data.values():
@@ -325,11 +365,18 @@ class UpstoxFeed:
                 kind, sym = ref
                 ltp = v.get("last_price")
                 net = v.get("net_change")
+                accept = settled or (before_auction and bool(net))
                 if kind == "index":
-                    if accept and ltp:
-                        store.index.ltp = float(ltp)
+                    ix = store.indices.get(sym)
+                    if ix is not None and accept and ltp:
+                        ohlc = v.get("ohlc") or {}
+                        ix.on_price(float(ltp), _f(ohlc.get("high")), _f(ohlc.get("low")))
+                        if ohlc.get("open"):
+                            ix.day_open = float(ohlc["open"])
                         if net is not None:
-                            store.index.prev_close = float(ltp) - float(net)
+                            ix.prev_close = float(ltp) - float(net)
+                        if live:
+                            ix.builder.on_tick(now.timestamp(), float(ltp), None)
                     continue
                 st = store.stocks.get(sym)
                 if st is None:
@@ -349,6 +396,8 @@ class UpstoxFeed:
                 if v.get("total_buy_quantity") and v.get("total_sell_quantity"):
                     st.book_buy = float(v["total_buy_quantity"])
                     st.book_sell = float(v["total_sell_quantity"])
+                if v.get("volume"):
+                    st.volume = float(v["volume"])
                 if st.prev_close is None and net is not None:
                     st.prev_close = float(ltp) - float(net)
                 if live:
@@ -360,10 +409,12 @@ class UpstoxFeed:
         wait = self._last_req + CANDLE_GAP - time.monotonic()
         if wait > 0:
             time.sleep(wait)
+        self.store.budget.acquire("candle", self._stop)
         self._last_req = time.monotonic()
         try:
             return fn(*args)
         except RateLimited:
+            self.store.budget.penalize("candle")
             self.store.set_note("Upstox rate limit reached. Pausing for a minute.")
             time.sleep(60)
             self.store.set_note(None)
@@ -400,7 +451,64 @@ class UpstoxFeed:
             path.write_text(json.dumps({"daily": [[b.t, b.o, b.h, b.l, b.c, b.v] for b in daily], "prev_oi": prev_oi}))
         return daily, prev_oi
 
+    def _index_keys(self) -> dict[str, str]:
+        return {sym: key for key, (kind, sym) in self.keys.items() if kind == "index"}
+
+    def _load_index_history(self, client, sd: date, stop: threading.Event) -> None:
+        """90 days of daily candles (cached per session) and today's 5-minute bars, per index."""
+        for iid, key in self._index_keys().items():
+            if stop.is_set():
+                return
+            path = self._cache_dir() / sd.isoformat() / f"_index_{iid}.json"
+            daily: list[Bar] = []
+            if path.exists():
+                try:
+                    daily = [Bar(*row) for row in json.loads(path.read_text())]
+                except (ValueError, TypeError):
+                    daily = []
+            if not daily:
+                rows = parse_candles(self._candle(client.historical, key, "days", 1, sd - timedelta(days=1),
+                                                  sd - timedelta(days=130)))
+                daily = [b for d, b, _ in rows if d < sd][-90:]
+                if daily:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(json.dumps([[b.t, b.o, b.h, b.l, b.c, b.v] for b in daily]))
+            self.apply_index_history(iid, daily, self._intraday(client, key, sd))
+
+    def refresh_index_bars(self, client, stop: threading.Event) -> None:
+        sd = self.store.session_date
+        for iid, key in self._index_keys().items():
+            if stop.is_set():
+                return
+            bars = self._intraday(client, key, sd)
+            if bars:
+                self.apply_index_history(iid, None, bars)
+
+    def apply_index_history(self, iid: str, daily, intraday: list[Bar]) -> None:
+        now_ts = self.now().timestamp()
+        closed = [b for b in intraday if b.t + 300 <= now_ts]
+        partial = intraday[-1] if intraday and intraday[-1].t + 300 > now_ts else None
+        with self.store.lock:
+            ix = self.store.indices.get(iid)
+            if ix is None:
+                return
+            if daily:
+                ix.daily = daily
+                if ix.prev_close is None:
+                    ix.prev_close = daily[-1].c
+            if closed or partial:
+                ix.builder.seed(closed, partial)
+            bars = ix.bars()
+            if bars:
+                if ix.ltp is None:
+                    ix.ltp = bars[-1].c
+                if ix.day_open is None:
+                    ix.day_open = bars[0].o
+                ix.day_high = max([b.h for b in bars] + ([ix.day_high] if ix.day_high else []))
+                ix.day_low = min([b.l for b in bars] + ([ix.day_low] if ix.day_low else []))
+
     def _load_history(self, client, sd: date, stop: threading.Event) -> None:
+        self._load_index_history(client, sd, stop)
         total = len(self.universe)
         self.store.set_loading(0, total)
         for i, (sym, eq, fut) in enumerate(self.universe):
@@ -453,3 +561,13 @@ class UpstoxFeed:
                     st.day_open = bars[0].o
                 if st.vwap is None:
                     st.vwap = bars_vwap(bars)
+
+
+PREOPEN_AUCTION = dtime(9, 0)
+
+
+def _f(v) -> float | None:
+    try:
+        return float(v) if v else None
+    except (TypeError, ValueError):
+        return None

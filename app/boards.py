@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from .config import Settings
+from .feeds.chains import ChainService
 from .store import Store
 
 log = logging.getLogger("zonescope.boards")
@@ -24,6 +25,7 @@ class Board:
         self.store = Store(settings)
         self.feed = feed or feed_factory(settings, self.store)
         self.store.feed = self.feed
+        self.chains = ChainService(self.store, self.feed)   # option chains, fetched only when viewed
         self._factory = feed_factory
         self.subscribers: set[asyncio.Queue] = set()
         self.keep_warm = keep_warm          # compute even when nobody is watching (your own computer)
@@ -54,6 +56,7 @@ class Board:
         self.settings = settings
         self.feed = self._factory(settings, store)
         store.feed = self.feed
+        self.chains = ChainService(store, self.feed)
         self.start()
 
     def touch(self) -> None:

@@ -6,7 +6,8 @@ from urllib.parse import parse_qs, urlparse
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from app.feeds import make_feed
+from app.feeds import demo_market, make_feed
+from app.instruments import Instruments, OptionUnderlying
 from app.market_time import IST
 from app.server import create_app
 from app.upstox_login import LoginError, token_expiry
@@ -19,6 +20,7 @@ LOGINS = {   # code Upstox would hand back -> token response
     "code-bimal": {"access_token": "tok-bimal", "user_id": "CD5678", "user_name": "Bimal"},
 }
 SYMBOL = {"tok-asha": "ASHA", "tok-asha-2": "ASHA", "tok-bimal": "BIMAL"}
+SPOT = {"tok-asha": 24000.0, "tok-asha-2": 24000.0, "tok-bimal": 26000.0}   # each login sees its own chain
 
 
 class StubUpstox:
@@ -44,6 +46,16 @@ class StubUpstox:
 
     def status(self):
         return {"state": "open", "label": "Live · Upstox", "live": True}
+
+    chain_simulated = False
+
+    def options_meta(self):
+        return Instruments(NOW.date().isoformat(), [], {},
+                           {"NIFTY": OptionUnderlying("NSE_INDEX|Nifty 50", 75, ["2026-12-08"], [])})
+
+    def fetch_chain(self, symbol, key, expiry):
+        spot = SPOT[self.settings.upstox_access_token]
+        return demo_market.chain_rows("NIFTY", spot, 0.13, NOW, datetime(2026, 12, 8).date(), 1, 0, 60, True)
 
 
 def factory(settings, store):
@@ -216,3 +228,25 @@ def test_a_tunnel_on_this_computer_does_not_count_as_local(tmp_path):
         r = c.post("/api/connect/demo", json={}, headers={"X-Forwarded-For": "203.0.113.9"})
         assert r.status_code == 403 and not (tmp_path / ".env").exists()
         assert c.get("/api/connect", headers={"X-Forwarded-For": "203.0.113.9"}).json()["local"] is False
+
+
+def test_option_chains_and_market_pages_stay_per_person(tmp_path):
+    site = Site(tmp_path)
+    with site.client() as asha, site.client() as bimal, site.client() as visitor:
+        login(asha, "code-asha")
+        login(bimal, "code-bimal")
+        a = asha.get("/api/options/chain?symbol=NIFTY").json()
+        b = bimal.get("/api/options/chain?symbol=NIFTY").json()
+        v = visitor.get("/api/options/chain?symbol=NIFTY").json()
+        assert a["summary"]["spot"] == 24000.0 and not a["simulated"]
+        assert b["summary"]["spot"] == 26000.0 and not b["simulated"]
+        assert v["simulated"] and v["available"]
+        assert asha.get("/api/options/chain?symbol=RELIANCE").status_code == 404   # not on Asha's list
+        assert visitor.get("/api/options/chain?symbol=RELIANCE").json()["simulated"]
+        assert asha.get("/api/market").json()["simulated"] is False
+        assert visitor.get("/api/market").json()["simulated"] is True
+        for path in ("/api/market", "/api/calendar", "/api/options/chain?symbol=NIFTY"):
+            body = asha.get(path).text
+            assert "tok-asha" not in body and "AB1234" not in body
+        boards = [acct.board for acct in site.app.state.accounts.values()]
+        assert len({id(bd.chains) for bd in boards}) == 2

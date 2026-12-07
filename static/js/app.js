@@ -14,6 +14,7 @@
     hhmm: (t) => timeFmt.format(new Date(t * 1000)),
   };
 
+  const ZS = window.ZS;
   const state = { snap: null, selected: null, detail: null, inflight: false, pending: false };
   const chart = new window.ZoneChart($('#chart'), $('#tip'));
 
@@ -45,7 +46,7 @@
     if (!state.selected) {
       const first = s.picks.bullish[0] || s.picks.bearish[0] || (s.bullish[0] && s.bullish[0].symbol) || (s.bearish[0] && s.bearish[0].symbol);
       if (first) select(first, false);
-    } else if (currentView() === 'board') {
+    } else if (ZS.view() === 'board') {
       loadDetail();
     }
     document.dispatchEvent(new CustomEvent('zs:snapshot', { detail: s }));
@@ -99,8 +100,15 @@
     }
     setStatus(st);
     $('#clock').textContent = s.asof_label ? s.asof_label.slice(0, 5) + ' IST' : '--:--';
-    const idx = s.index || {};
-    $('#index').innerHTML = `<span class="k">${esc(idx.name || 'NIFTY 50')}</span><b>${fmt.price(idx.ltp)} <span class="${fmt.cls(idx.chg)}">${fmt.pct(idx.chg)}</span></b>`;
+    const byId = {};
+    (s.indices || []).forEach((ix) => { byId[ix.id] = ix; });
+    if (!byId.NIFTY && s.index) byId.NIFTY = Object.assign({ id: 'NIFTY' }, s.index);
+    $('#index').innerHTML = [['NIFTY', 'NIFTY'], ['BANKNIFTY', 'BANK'], ['VIX', 'VIX']]
+      .filter(([id]) => byId[id] && byId[id].ltp)
+      .map(([id, label]) => {
+        const ix = byId[id];
+        return `<a class="chip" href="#overview" title="${esc(ix.name)}"><span class="k">${label}</span><b>${fmt.price(ix.ltp)}</b> <span class="${fmt.cls(ix.chg)}">${fmt.pct(ix.chg)}</span></a>`;
+      }).join('') || '<span class="chip"><span class="k">NIFTY</span><b>–</b></span>';
     const ld = s.loading || {};
     const loadingEl = $('#loading');
     loadingEl.hidden = !(ld.total && ld.done < ld.total);
@@ -389,33 +397,27 @@
     dlg.close();
   });
 
-  // ------------------------------------------------------------------ views
-  function currentView() { return location.hash === '#funnel' ? 'funnel' : 'board'; }
-  function applyView() {
-    const v = currentView();
-    document.body.classList.toggle('view-funnel', v === 'funnel');
-    document.querySelectorAll('.views a').forEach((a) => a.classList.toggle('on', a.dataset.view === v));
-    if (v === 'board') {
+  // ------------------------------------------------------------------ the Board page
+  ZS.views.define({
+    id: 'board',
+    show(param) {
+      if (param && param.toUpperCase() !== state.selected) select(param.toUpperCase(), false);
       chart.draw();
       if (state.snap) renderStrip(state.snap);
       loadDetail();
-    }
-    document.dispatchEvent(new CustomEvent('zs:view', { detail: v }));
-  }
-  window.addEventListener('hashchange', applyView);
-  applyView();
+    },
+  });
 
-  // shared with funnel.js
-  window.ZS = {
+  // shared with funnel.js and the other pages
+  Object.assign(window.ZS, {
     fmt, esc,
     snap: () => state.snap,
-    view: currentView,
     open(sym) {
-      if (currentView() !== 'board') location.hash = '#board';
+      if (ZS.view() !== 'board') location.hash = '#board';
       select(sym, false);
       window.scrollTo({ top: 0 });
     },
-  };
+  });
 
   connect();
 })();

@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta
 
 from ..market_time import (CLOSE, IST, OPEN, at, is_trading_day, market_status,
                            session_date_for)
-from ..models import Bar
+from ..models import INDICES, Bar
 from ..store import bars_vwap
 from ..universe import INDEX_FUT_NAMES, sector_of
 
@@ -185,7 +185,9 @@ class KiteFeed:
                 tokens[eq_tok] = ("eq", sym)
                 tokens[fut_tok] = ("fut", sym)
             if index_token:
-                tokens[index_token] = ("index", "NIFTY 50")
+                tokens[index_token] = ("index", "NIFTY")
+            for iid, tok in getattr(self, "_index_tokens", {}).items():
+                tokens.setdefault(tok, ("index", iid))
             self.tokens = tokens
             self.store.set_note(None)
             self._booted = True
@@ -218,11 +220,15 @@ class KiteFeed:
                 best[name] = (exp, int(r["instrument_token"]))
         eq: dict[str, int] = {}
         index_token = None
+        by_name = {kite_sym: iid for iid, (_, _, kite_sym) in INDICES.items()}
+        self._index_tokens = {}
         for r in kite.instruments("NSE"):
             if r.get("segment") == "NSE" and r.get("instrument_type") == "EQ":
                 eq[r["tradingsymbol"]] = int(r["instrument_token"])
-            elif r.get("tradingsymbol") == "NIFTY 50":
-                index_token = int(r["instrument_token"])
+            elif r.get("tradingsymbol") in by_name:
+                self._index_tokens[by_name[r["tradingsymbol"]]] = int(r["instrument_token"])
+                if r["tradingsymbol"] == "NIFTY 50":
+                    index_token = int(r["instrument_token"])
         universe = sorted((n, eq[n], tok) for n, (_, tok) in best.items() if n in eq)
         return universe, index_token
 
@@ -364,8 +370,16 @@ class KiteFeed:
                     continue
                 kind, sym = ref
                 if kind == "index":
-                    if accept_prices and tk.get("last_price"):
-                        self.store.index.ltp = float(tk["last_price"])
+                    ix = self.store.indices.get(sym)
+                    if ix is not None and accept_prices and tk.get("last_price"):
+                        ohlc = tk.get("ohlc") or {}
+                        ix.on_price(float(tk["last_price"]), ohlc.get("high"), ohlc.get("low"))
+                        if ohlc.get("open"):
+                            ix.day_open = float(ohlc["open"])
+                        if ohlc.get("close") and ix.prev_close is None:
+                            ix.prev_close = float(ohlc["close"])
+                        if live:
+                            ix.builder.on_tick(now.timestamp(), float(tk["last_price"]), None)
                     continue
                 st = self.store.stocks.get(sym)
                 if st is None:
@@ -386,6 +400,8 @@ class KiteFeed:
                 if tk.get("total_buy_quantity") and tk.get("total_sell_quantity"):
                     st.book_buy = float(tk["total_buy_quantity"])
                     st.book_sell = float(tk["total_sell_quantity"])
+                if tk.get("volume_traded"):
+                    st.volume = float(tk["volume_traded"])
                 if live:
                     ts = tk.get("exchange_timestamp") or tk.get("last_trade_time")
                     ts = ts.timestamp() if isinstance(ts, datetime) else now.timestamp()

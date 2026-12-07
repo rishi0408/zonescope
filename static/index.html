@@ -4,24 +4,52 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>ZoneScope</title>
-<meta name="description" content="Live order blocks, liquidity levels and intraday strength for NSE F&O stocks.">
+<meta name="description" content="NSE F&O market overview, order blocks, option-implied ranges and intraday strength.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101622'/%3E%3Crect x='7' y='13' width='18' height='7' rx='1.5' fill='%2335c98b' opacity='.85'/%3E%3Cpath d='M7 9h18M7 24h18' stroke='%236aa9ff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/css/app.css?v=7">
+<link rel="stylesheet" href="/static/css/app.css?v=8">
+<link rel="stylesheet" href="/static/css/views.css?v=1">
 <script src="/static/js/theme.js?v=1"></script>
 </head>
 <body>
+<nav class="rail" id="rail" aria-label="Pages">
+  <a class="rail-brand" href="#overview" aria-label="ZoneScope home">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" class="b-bg"/><rect x="7" y="13" width="18" height="7" rx="1.5" class="b-zone"/><path d="M7 9h18M7 24h18" class="b-line"/></svg>
+    <span class="lbl">ZoneScope</span>
+  </a>
+  <div class="rail-group">
+    <span class="rail-h">Today</span>
+    <a href="#overview" data-view="overview" data-src="/static/js/views/overview.js?v=1" title="Overview">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>
+      <span class="lbl">Overview</span></a>
+    <a href="#board" data-view="board" title="Board">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v4M6 17v4M18 5v3M18 16v4M12 2v3M12 15v6"/><rect x="4" y="7" width="4" height="10" rx="1"/><rect x="10" y="5" width="4" height="10" rx="1"/><rect x="16" y="8" width="4" height="8" rx="1"/></svg>
+      <span class="lbl">Board</span></a>
+    <a href="#funnel" data-view="funnel" title="Funnel">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18l-7 8v6l-4 2v-8z"/></svg>
+      <span class="lbl">Funnel</span></a>
+    <a href="#calendar" data-view="calendar" data-src="/static/js/views/calendar.js?v=1" title="Calendar">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+      <span class="lbl">Calendar</span></a>
+  </div>
+  <div class="spacer"></div>
+  <button type="button" class="rail-mini" id="rail-mini" aria-pressed="false" title="Narrow or widen the menu">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg><span class="lbl">Narrow menu</span>
+  </button>
+</nav>
+<div class="scrim" id="scrim"></div>
+
+<div class="page">
 <header class="top">
+  <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="Open the menu" aria-controls="rail">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+  </button>
   <div class="brand">
     <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" class="b-bg"/><rect x="7" y="13" width="18" height="7" rx="1.5" class="b-zone"/><path d="M7 9h18M7 24h18" class="b-line"/></svg>
     <span>ZoneScope</span>
   </div>
-  <nav class="views" aria-label="Views">
-    <a href="#board" data-view="board" class="on">Board</a>
-    <a href="#funnel" data-view="funnel">Funnel</a>
-  </nav>
   <div class="status" id="status"><i class="dot"></i><span id="status-label">Connecting…</span></div>
   <div class="hstat"><span class="k">Board time</span><b id="clock">--:--</b></div>
-  <div class="hstat" id="index"><span class="k">NIFTY 50</span><b>–</b></div>
+  <div class="chips" id="index"><span class="chip"><span class="k">NIFTY</span><b>–</b></span></div>
   <div class="hstat" id="loading" hidden><span class="k">History</span><b>0/0</b></div>
   <div class="spacer"></div>
   <button class="conn" id="conn" type="button" aria-haspopup="dialog"><i class="dot"></i><span id="conn-label">Connect Upstox</span></button>
@@ -32,7 +60,10 @@
 <div class="notes" id="notes" hidden></div>
 
 <main class="wrap">
-  <section class="card funnel" id="funnel-view" aria-label="Order-flow funnel">
+  <section class="view ov" data-view="overview" aria-label="Market overview"></section>
+  <section class="view cal" data-view="calendar" aria-label="Market calendar"></section>
+
+  <section class="view card funnel" data-view="funnel" id="funnel-view" aria-label="Order-flow funnel">
     <div class="fn-bar">
       <input id="fn-search" type="search" placeholder="Search stocks" autocomplete="off" spellcheck="false" aria-label="Highlight a stock">
       <div class="seg" id="fn-side" role="group" aria-label="Side">
@@ -65,6 +96,7 @@
   </section>
   <div class="pop" id="pop" hidden></div>
 
+  <div class="view view-group" data-view="board">
   <section class="card picture" aria-label="Market picture">
     <div class="pic-head">
       <h2>Market picture</h2>
@@ -128,12 +160,14 @@
     <div class="board-head"><h2>Sector flow</h2><span class="sub">average move vs previous close · one cell per stock</span></div>
     <div id="sector-rows"></div>
   </section>
+  </div>
 </main>
 
 <footer class="foot">
   ZoneScope is a market analytics tool. Nothing here is investment advice or a recommendation to buy or sell.
   Trading in F&amp;O carries a high risk of loss. <span id="demo-note" hidden>Demo mode shows a synthetic market, not real prices.</span>
 </footer>
+</div>
 
 <dialog id="conn-dlg" class="dlg" aria-labelledby="conn-title">
   <form id="conn-form" novalidate>
@@ -172,8 +206,10 @@
   </form>
 </dialog>
 
+<script src="/static/js/router.js?v=1"></script>
+<script src="/static/js/widgets.js?v=1"></script>
 <script src="/static/js/chart.js?v=2"></script>
-<script src="/static/js/app.js?v=10"></script>
-<script src="/static/js/funnel.js?v=6"></script>
+<script src="/static/js/app.js?v=11"></script>
+<script src="/static/js/funnel.js?v=7"></script>
 </body>
 </html>

@@ -4,7 +4,10 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
+from app import instruments
 from app.config import Settings
+from app.feeds import demo_market
+from app.feeds.chains import ChainService
 from app.feeds import upstox as up
 from app.feeds.upstox import UpstoxFeed, build_universe, parse_candles
 from app.market_time import IST, OPEN, at
@@ -26,8 +29,25 @@ INSTRUMENTS = [
     {"segment": "NSE_FO", "instrument_type": "FUT", "underlying_type": "INDEX", "underlying_symbol": "NIFTY",
      "underlying_key": "NSE_INDEX|Nifty 50", "instrument_key": "NSE_FO|5", "expiry": MS(date(2026, 12, 29))},
     {"segment": "NSE_FO", "instrument_type": "CE", "underlying_type": "EQUITY", "underlying_symbol": "SBIN",
-     "underlying_key": "NSE_EQ|INE062A01020", "instrument_key": "NSE_FO|6", "expiry": MS(date(2026, 12, 29))},
+     "underlying_key": "NSE_EQ|INE062A01020", "instrument_key": "NSE_FO|6", "expiry": MS(date(2026, 12, 29)),
+     "lot_size": 750, "weekly": False},
+    {"segment": "NSE_FO", "instrument_type": "PE", "underlying_type": "INDEX", "underlying_symbol": "NIFTY",
+     "underlying_key": "NSE_INDEX|Nifty 50", "instrument_key": "NSE_FO|7", "expiry": MS(date(2026, 12, 8)),
+     "lot_size": 75, "weekly": True},
+    {"segment": "NSE_FO", "instrument_type": "CE", "underlying_type": "INDEX", "underlying_symbol": "NIFTY",
+     "underlying_key": "NSE_INDEX|Nifty 50", "instrument_key": "NSE_FO|8", "expiry": MS(date(2026, 12, 29)),
+     "lot_size": 75, "weekly": False},
 ]
+
+# Index quotes: last price and change from the previous close.
+INDEX_PX = {"Nifty 50": (24500.0, 50.0), "Nifty Bank": (52000.0, -120.0), "Nifty Fin Service": (23500.0, 30.0),
+            "NIFTY MID SELECT": (12800.0, 12.0), "India VIX": (14.2, -0.3)}
+
+
+def _base(key):
+    if key.startswith("NSE_INDEX"):
+        return INDEX_PX[key.split("|", 1)[1]][0] / 100
+    return 1.0
 
 
 def iso(dt):
@@ -54,14 +74,22 @@ class FakeUpstox:
             elif k.startswith("NSE_FO"):
                 data["NSE_FO:" + k] = {"instrument_token": k, "last_price": 105.5, "oi": 1_100_000}
             else:
-                data["NSE_INDEX:Nifty 50"] = {"instrument_token": k, "last_price": 24500.0, "net_change": 50.0}
+                name = k.split("|", 1)[1]
+                px, net = INDEX_PX[name]
+                data["NSE_INDEX:" + name] = {"instrument_token": k, "last_price": px, "net_change": net,
+                                             "ohlc": {"open": px - net, "high": px * 1.002, "low": px * 0.995}}
         return data
+
+    def option_chain(self, key, expiry):
+        self.calls.append(("chain", key, expiry))
+        return demo_market.chain_rows("NIFTY", 24500.0, 0.13, self.now, date.fromisoformat(expiry), 7, 0, 60, True)
 
     def intraday(self, key, minutes=5):
         self.calls.append(("intraday", key))
+        k = _base(key)
         rows, t, p = [], at(TODAY, OPEN), 101.0
         while t <= self.now:
-            rows.append([iso(t), p, p + 0.5, p - 0.2, p + 0.3, 500, 0])
+            rows.append([iso(t), p * k, (p + 0.5) * k, (p - 0.2) * k, (p + 0.3) * k, 500, 0])
             p += 0.3
             t += timedelta(minutes=5)
         return list(reversed(rows))                   # Upstox returns newest first
@@ -73,7 +101,8 @@ class FakeUpstox:
             while d <= to_date:
                 if d.weekday() < 5:
                     oi = 1_000_000 if key.startswith("NSE_FO") else 0
-                    rows.append([iso(at(d, OPEN).replace(hour=0, minute=0)), 100, 102, 99, 101, 1e5, oi])
+                    k = _base(key)
+                    rows.append([iso(at(d, OPEN).replace(hour=0, minute=0)), 100 * k, 102 * k, 99 * k, 101 * k, 1e5, oi])
                 d += timedelta(days=1)
             return list(reversed(rows))
         return []
@@ -91,6 +120,9 @@ def make(tmp_path, now=LIVE, token="t" * 60, client=None):
 @pytest.fixture(autouse=True)
 def no_throttle(monkeypatch):
     monkeypatch.setattr(up, "CANDLE_GAP", 0)
+    instruments.clear()                  # the parsed instrument list is shared per day; start each test clean
+    yield
+    instruments.clear()
 
 
 def test_universe_uses_nearest_stock_future_not_expiring_today():
@@ -118,7 +150,13 @@ def test_boot_loads_history_quotes_and_board(tmp_path):
     assert sbin.ltp == 105.0 and sbin.vwap == 103.0 and sbin.day_open == 101.0
     assert len(sbin.builder.closed) == 9 and sbin.builder.partial is not None   # 09:15..09:55 closed, 10:00 forming
     assert store.index.ltp == 24500.0 and store.index.prev_close == 24450.0
-    assert ("quotes", 5) in fake.calls                    # 2 stocks + 2 futures + NIFTY in one request
+    assert ("quotes", 9) in fake.calls                    # 2 stocks + 2 futures + 5 indices in one request
+    assert sum(1 for c in fake.calls if c[0] == "quotes") == 1
+    bank, vix = store.indices["BANKNIFTY"], store.indices["VIX"]
+    assert bank.ltp == 52000.0 and bank.prev_close == 52120.0 and bank.chg() < 0
+    assert vix.ltp == 14.2 and len(vix.daily) > 50 and vix.adr_pct() is not None
+    assert len(store.index.bars()) == 10 and store.index.day_high >= 24500.0
+    assert sbin.volume == 900000
     snap = store.compute()
     assert snap["counts"]["total"] == 2
     assert snap["status"]["label"].endswith("· Upstox")
@@ -133,7 +171,7 @@ def test_daily_history_is_cached_per_session(tmp_path):
     fake.calls.clear()
     _, store2, feed2, fake2 = make(tmp_path, client=fake)
     feed2.boot(fake, threading.Event())
-    assert first == 4 and sum(1 for c in fake.calls if isinstance(c, tuple) and c[0] == "historical") == 0
+    assert first == 4 + 5 and sum(1 for c in fake.calls if isinstance(c, tuple) and c[0] == "historical") == 0
     assert "instruments" not in fake.calls                # universe cached for the day too
 
 
@@ -230,3 +268,85 @@ def test_post_close_candles_are_dropped(tmp_path):
     bars = feed._intraday(fake, "NSE_EQ|INE062A01020", TODAY)
     assert len(bars) == 75
     assert datetime.fromtimestamp(bars[-1].t, IST).strftime("%H:%M") == "15:25"
+
+
+def test_index_bars_refresh_separately_from_stock_bars(tmp_path):
+    _, store, feed, fake = make(tmp_path)
+    feed.boot(fake, threading.Event())
+    fake.calls.clear()
+    feed.refresh_index_bars(fake, threading.Event())
+    fetched = {c[1] for c in fake.calls if c[0] == "intraday"}
+    assert fetched == {k for k, (kind, _) in feed.keys.items() if kind == "index"} and len(fetched) == 5
+
+
+def test_option_chain_is_cached_and_checked(tmp_path):
+    _, store, feed, fake = make(tmp_path)
+    feed.boot(fake, threading.Event())
+    feed.client = fake
+    clock = [1000.0]
+    svc = ChainService(store, feed, clock=lambda: clock[0])
+    assert svc.underlyings() == ["NIFTY", "SBIN"]
+    assert svc.expiries("NIFTY") == ["2026-12-08", "2026-12-29"]
+    fake.calls.clear()
+    d = svc.chain("NIFTY")
+    assert d["available"] and not d["simulated"] and d["expiry"] == "2026-12-08" and d["lot"] == 75
+    s = d["summary"]
+    assert 24000 < s["max_pain"] < 25000 and s["pcr"] > 0 and s["range_today"][0] < 24500 < s["range_today"][1]
+    clock[0] += 5
+    svc.chain("NIFTY")
+    assert sum(1 for c in fake.calls if c[0] == "chain") == 1        # inside the 20 s cache
+    clock[0] += 25
+    svc.chain("NIFTY")
+    assert sum(1 for c in fake.calls if c[0] == "chain") == 2
+    with pytest.raises(ValueError):
+        svc.chain("NIFTY", "2026-12-09")
+    with pytest.raises(KeyError):
+        svc.chain("TCS")
+
+
+def test_bad_chain_keeps_the_last_good_one(tmp_path):
+    _, store, feed, fake = make(tmp_path)
+    feed.boot(fake, threading.Event())
+    feed.client = fake
+    clock = [1000.0]
+    svc = ChainService(store, feed, clock=lambda: clock[0])
+    good = svc.chain("NIFTY")["summary"]
+    def empty(key, expiry):                              # Upstox sends an empty chain
+        fake.calls.append(("chain", key, expiry))
+        return []
+    fake.option_chain = empty
+    clock[0] += 30
+    d = svc.chain("NIFTY")
+    assert d["available"] and d["stale"] and d["summary"] == good and d["reason"]
+    calls = sum(1 for c in fake.calls if c[0] == "chain")
+    clock[0] += 10                                       # inside the 30 s back-off: no new request
+    svc.chain("NIFTY")
+    assert sum(1 for c in fake.calls if c[0] == "chain") == calls == 2
+    clock[0] += 25                                       # back-off over: try again
+    svc.chain("NIFTY")
+    assert sum(1 for c in fake.calls if c[0] == "chain") == 3
+
+
+def test_rate_limited_chain_pauses_the_family(tmp_path):
+    _, store, feed, fake = make(tmp_path)
+    feed.boot(fake, threading.Event())
+    feed.client = fake
+
+    def limited(key, expiry):
+        raise up.RateLimited("429")
+    fake.option_chain = limited
+    svc = ChainService(store, feed)
+    d = svc.chain("NIFTY")
+    assert not d["available"] and "rate limit" in d["reason"]
+    assert store.budget.paused("chain")
+
+
+def test_overnight_quotes_show_the_last_session_until_the_auction(tmp_path):
+    night = datetime(2026, 12, 2, 2, 0, tzinfo=IST)       # Upstox may have no candles yet for the 1st
+    _, store, feed, fake = make(tmp_path, now=night)
+    feed.boot(fake, threading.Event())
+    assert store.session_date == date(2026, 12, 1)
+    assert store.stocks["SBIN"].ltp == 105.0 and store.index.ltp == 24500.0 and store.index.chg() > 0
+    reset = {"x": {"instrument_token": "NSE_INDEX|Nifty Bank", "last_price": 51000.0, "net_change": 0.0}}
+    feed.apply_quotes(reset)                               # a quote already reset for the new day
+    assert store.indices["BANKNIFTY"].ltp == 52000.0

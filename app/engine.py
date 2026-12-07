@@ -332,6 +332,7 @@ class Analysis:
     delta_cr: float = 0.0
     delta_frac: float = 0.0
     book_ratio: float | None = None
+    turnover: float = 0.0          # rupees traded today
     checks: list = field(default_factory=list)
     agree: int = 0
     known: int = 0
@@ -406,6 +407,10 @@ def analyze(st: StockInput, session_open: int, event_risk_adr: float = 2.5,
         a.buy_share, a.delta_cr, a.delta_frac = prof["buy_share"], prof["delta_cr"], prof["delta_frac"]
     if st.book_buy and st.book_sell:
         a.book_ratio = st.book_buy / (st.book_buy + st.book_sell)
+    if st.volume and st.vwap:
+        a.turnover = st.volume * st.vwap
+    else:
+        a.turnover = sum((b.h + b.l + b.c) / 3 * b.v for b in every)
     a.checks = flow_checks(a)
     a.known = sum(1 for c in a.checks if c["lean"] is not None)
     a.agree = sum(1 for c in a.checks if a.side and c["lean"] == a.side)
