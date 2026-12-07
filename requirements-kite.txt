@@ -1,0 +1,1 @@
+kiteconnect>=5.0     # only for MARKET_MODE=kite (paid Zerodha Kite Connect)

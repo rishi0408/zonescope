@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en-IN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ZoneScope</title>
+<meta name="description" content="Live order blocks, liquidity levels and intraday strength for NSE F&O stocks.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101622'/%3E%3Crect x='7' y='13' width='18' height='7' rx='1.5' fill='%2335c98b' opacity='.85'/%3E%3Cpath d='M7 9h18M7 24h18' stroke='%236aa9ff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/css/app.css?v=7">
+<script src="/static/js/theme.js?v=1"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" class="b-bg"/><rect x="7" y="13" width="18" height="7" rx="1.5" class="b-zone"/><path d="M7 9h18M7 24h18" class="b-line"/></svg>
+    <span>ZoneScope</span>
+  </div>
+  <nav class="views" aria-label="Views">
+    <a href="#board" data-view="board" class="on">Board</a>
+    <a href="#funnel" data-view="funnel">Funnel</a>
+  </nav>
+  <div class="status" id="status"><i class="dot"></i><span id="status-label">Connecting…</span></div>
+  <div class="hstat"><span class="k">Board time</span><b id="clock">--:--</b></div>
+  <div class="hstat" id="index"><span class="k">NIFTY 50</span><b>–</b></div>
+  <div class="hstat" id="loading" hidden><span class="k">History</span><b>0/0</b></div>
+  <div class="spacer"></div>
+  <button class="conn" id="conn" type="button" aria-haspopup="dialog"><i class="dot"></i><span id="conn-label">Connect Upstox</span></button>
+  <button class="icon-btn" id="theme" type="button" aria-label="Switch colour theme" title="Switch theme">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z"/></svg>
+  </button>
+</header>
+<div class="notes" id="notes" hidden></div>
+
+<main class="wrap">
+  <section class="card funnel" id="funnel-view" aria-label="Order-flow funnel">
+    <div class="fn-bar">
+      <input id="fn-search" type="search" placeholder="Search stocks" autocomplete="off" spellcheck="false" aria-label="Highlight a stock">
+      <div class="seg" id="fn-side" role="group" aria-label="Side">
+        <button type="button" data-side="all" class="on">All <b id="fn-n-all">–</b></button>
+        <button type="button" data-side="bull">Bullish <b id="fn-n-bull">–</b></button>
+        <button type="button" data-side="bear">Bearish <b id="fn-n-bear">–</b></button>
+      </div>
+      <select id="fn-sector" aria-label="Sector"><option value="">All sectors</option></select>
+      <select id="fn-sort" aria-label="Sort">
+        <option value="score">Setup score (flow + block)</option>
+        <option value="strength">Clean strength</option>
+        <option value="conv">Conviction</option>
+        <option value="chg">Biggest move</option>
+      </select>
+      <span class="fn-hint">Hover or tap a stock for every reading. Click to open its chart.</span>
+    </div>
+    <div class="fn-body" id="fn-body">
+      <div class="fn-flow">
+        <div class="fn-sectors" id="fn-sectors"></div>
+        <div class="fn-canvas-wrap">
+          <canvas id="fn-canvas" aria-label="Every stock's move through the session"></canvas>
+          <div class="fn-tally"><span class="up" id="fn-t-bull">▲ –</span><span class="dn" id="fn-t-bear">▼ –</span></div>
+        </div>
+      </div>
+      <div class="fn-tiers" id="fn-tiers"></div>
+      <div class="fn-cards" id="fn-cards"></div>
+      <svg class="fn-links" id="fn-links" aria-hidden="true"></svg>
+    </div>
+    <p class="fn-foot">Buy share and volume delta are estimated from candles (where each candle closed within its range), not from trade-by-trade data. A check the data source can't supply is shown as unknown and left out of the count.</p>
+  </section>
+  <div class="pop" id="pop" hidden></div>
+
+  <section class="card picture" aria-label="Market picture">
+    <div class="pic-head">
+      <h2>Market picture</h2>
+      <div class="counts"><span class="up" id="n-bull">▲ –</span><span class="dn" id="n-bear">▼ –</span></div>
+      <div class="sec-call" id="lagging"></div>
+      <div class="sec-call" id="leading"></div>
+    </div>
+    <div class="strip" id="strip"></div>
+    <div class="breadth">
+      <div class="bbar"><i class="adv" id="b-adv"></i><i class="dec" id="b-dec"></i></div>
+      <div class="blabel"><span id="b-adv-l">Advancing –</span><span id="b-dec-l">Declining –</span></div>
+    </div>
+  </section>
+
+  <section class="grid">
+    <aside class="card board bull" aria-label="Bullish board">
+      <div class="board-head"><h2><span class="up">▲</span> Bullish</h2><span class="sub" id="bull-sub">top 20 by clean strength</span></div>
+      <div class="cols"><span>#</span><span></span><span>Stock</span><span class="r">Chg</span><span title="Strength: move from the open in ADRs × efficiency">Str</span><span class="r" title="Conviction, 0–99">Conv</span></div>
+      <ol class="rows" id="bull-rows"></ol>
+    </aside>
+
+    <section class="card focus" id="focus" aria-label="Selected stock">
+      <div class="focus-head">
+        <div class="ident">
+          <h2 id="f-sym">–</h2>
+          <span class="sector" id="f-sector"></span>
+        </div>
+        <div class="px"><b id="f-ltp">–</b><span id="f-chg" class="chg"></span></div>
+        <div class="rule" id="f-rule"></div>
+        <div class="spacer"></div>
+        <div class="nav">
+          <button type="button" class="btn" id="prev" title="Previous stock (↑)">‹</button>
+          <button type="button" class="btn" id="next" title="Next stock (↓)">›</button>
+          <input id="search" list="symbols" placeholder="Search stock" autocomplete="off" spellcheck="false" aria-label="Search any F&O stock">
+          <datalist id="symbols"></datalist>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="chart" aria-label="5-minute chart with order blocks and levels"></canvas>
+        <div class="tip" id="tip" hidden></div>
+      </div>
+      <div class="legend">
+        <span><i class="lg box"></i>Order block</span>
+        <span><i class="lg z"></i>Z zone</span>
+        <span><i class="lg stop"></i>Stop: setup is wrong past here</span>
+        <span><i class="lg tgt"></i>T1 / T2 liquidity ahead</span>
+        <span><i class="lg vwap"></i>VWAP</span>
+        <span><i class="lg extra"></i>Levels on the way</span>
+      </div>
+      <div class="stats" id="stats"></div>
+    </section>
+
+    <aside class="card board bear" aria-label="Bearish board">
+      <div class="board-head"><h2><span class="dn">▼</span> Bearish</h2><span class="sub" id="bear-sub">top 20 by clean strength</span></div>
+      <div class="cols"><span>#</span><span></span><span>Stock</span><span class="r">Chg</span><span title="Strength: move from the open in ADRs × efficiency">Str</span><span class="r" title="Conviction, 0–99">Conv</span></div>
+      <ol class="rows" id="bear-rows"></ol>
+    </aside>
+  </section>
+
+  <section class="card sectors" aria-label="Sector flow">
+    <div class="board-head"><h2>Sector flow</h2><span class="sub">average move vs previous close · one cell per stock</span></div>
+    <div id="sector-rows"></div>
+  </section>
+</main>
+
+<footer class="foot">
+  ZoneScope is a market analytics tool. Nothing here is investment advice or a recommendation to buy or sell.
+  Trading in F&amp;O carries a high risk of loss. <span id="demo-note" hidden>Demo mode shows a synthetic market, not real prices.</span>
+</footer>
+
+<dialog id="conn-dlg" class="dlg" aria-labelledby="conn-title">
+  <form id="conn-form" novalidate>
+    <h2 id="conn-title">Connect Upstox</h2>
+    <p class="dlg-sub">Live NSE prices, candles, futures OI and order book, free with your Upstox account. The Analytics token is read-only: it can't place or change orders.</p>
+    <ol class="dlg-steps">
+      <li>Open <a href="https://account.upstox.com/developer/apps#analytics" target="_blank" rel="noopener">Upstox → My Apps → Analytics</a>.</li>
+      <li>Click the <b>copy icon</b> next to your token. (No token yet? Click <b>Generate Token</b> first.)</li>
+      <li>Paste it below and click <b>Connect</b>.</li>
+    </ol>
+    <label for="conn-token">Analytics token</label>
+    <input id="conn-token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the token here">
+    <p class="dlg-msg" id="conn-msg" role="status"></p>
+    <div class="dlg-actions">
+      <button type="button" class="btn-ghost" id="conn-demo">Use demo data</button>
+      <span class="spacer"></span>
+      <button type="button" class="btn-ghost" id="conn-close">Cancel</button>
+      <button type="submit" class="btn-primary" id="conn-go">Connect</button>
+    </div>
+    <p class="dlg-note">ZoneScope checks the token with Upstox, then saves it only on this computer, in its .env file (readable by your user only).</p>
+  </form>
+</dialog>
+
+<dialog id="acct-dlg" class="dlg" aria-labelledby="acct-title">
+  <form id="acct-form" novalidate>
+    <h2 id="acct-title">Your Upstox login</h2>
+    <p class="dlg-sub" id="acct-who">You're logged in with Upstox.</p>
+    <p class="dlg-note">ZoneScope uses your login only to read market data for your own board. It never places,
+      changes or cancels orders, and your board isn't shown to anyone else. The login ends at 3:30 AM IST or when you log out.</p>
+    <p class="dlg-msg" id="acct-msg" role="status"></p>
+    <div class="dlg-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn-ghost" id="acct-close">Close</button>
+      <button type="button" class="btn-primary" id="acct-out">Log out</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/js/chart.js?v=2"></script>
+<script src="/static/js/app.js?v=10"></script>
+<script src="/static/js/funnel.js?v=6"></script>
+</body>
+</html>

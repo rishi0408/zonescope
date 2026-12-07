@@ -1,0 +1,252 @@
+# ZoneScope
+
+A live order-block and liquidity board for NSE F&O stocks. It ranks every F&O stock by
+clean intraday strength every few seconds, shows the 20 strongest on each side, picks the
+best three per side, and draws each stock's order block, the level where the setup is
+wrong, and the liquidity ahead on a 5-minute chart.
+
+Read-only: it never places, changes or cancels orders.
+
+Two views, switched at the top of the page:
+
+- **Board**: market picture, the bullish and bearish boards, the selected stock's chart with
+  its order blocks and levels, and sector flow.
+- **Funnel** (`#funnel`): every stock's move through the session as a line, flowing into
+  ranked tiers of contenders (13–20, 8–12, 4–7, top 3) with a volume-at-price profile each,
+  and ending in setup cards with a mini chart, zone, levels and a 0–99 setup score. Filter by
+  side and sector, sort by setup score, clean strength, conviction or biggest move. Hover
+  (or tap) any stock for its five order-flow checks and order-block details. Click to open
+  its chart on the Board.
+
+## Start it
+
+Needs Python 3.10 or newer (https://www.python.org/downloads/; on Windows tick
+"Add python.exe to PATH") and internet for the first run.
+
+- **Mac:** double-click `start.command`. The first time, macOS may say it's from an
+  unidentified developer: right-click it, choose **Open**, then **Open** again.
+- **Windows:** double-click `start.bat`.
+
+The first run installs ZoneScope's packages (about a minute). Then it opens
+http://127.0.0.1:8010 in your browser. Keep the window open while you use it; close it to stop.
+
+Without a broker connected it runs the **demo**: a synthetic market of ~240 F&O names
+replayed at 20× speed from 10:00. Click **Connect Upstox** for real data (below).
+
+From a terminal instead: `python3 -m venv .venv`, `.venv/bin/pip install -r requirements.txt`,
+`.venv/bin/python -m app`.
+
+## Use it from your phone or other computers on your Wi-Fi
+
+No cloud: other devices connect straight to the computer running ZoneScope.
+
+1. In `.env` (copy `.env.example` if you don't have one) set
+   `HOST=0.0.0.0` and pick a password: `SHARE_PASSWORD=something-long`.
+2. Start ZoneScope. The window shows the address to use, for example
+   `On your Wi-Fi: http://192.168.1.20:8010`.
+3. On the phone or laptop (same Wi-Fi), open that address and enter the password
+   (any user name).
+
+- macOS may ask whether Python can accept incoming connections: click **Allow**.
+- Other devices can view everything but cannot connect a broker or change the data
+  source, and never see your token. Only the computer running ZoneScope can.
+- The computer must stay awake and on the same network. The address can change when the
+  router hands out a new one; the window always shows the current one.
+- Without `SHARE_PASSWORD`, anyone on that network can view the board. Set one on shared
+  or public Wi-Fi.
+
+## Give someone their own copy
+
+Send them the project **without your `.env`** (it holds your token), `.venv` or `.cache`.
+They unzip it, double-click the launcher, click **Connect Upstox** and paste **their own**
+Upstox token. Market data from your Upstox account is licensed for your own use, so
+each person should use their own account rather than yours.
+
+## Run it as a website (everyone logs in with Upstox)
+
+Set `SITE_MODE=public` and ZoneScope becomes a website:
+
+- Visitors see the demo board straight away, with a **Log in with Upstox** button.
+- Logging in takes them to Upstox's own login page. ZoneScope never sees their password or OTP.
+- Each logged-in person gets **a board of their own**, filled with their own Upstox login.
+  Nobody sees data fetched with someone else's account, and your own token in `.env` is
+  never used.
+- Logins last until 3:30 AM IST (Upstox's rule) or until the person clicks **Log out**,
+  which also ends the session at Upstox.
+
+### 1. Create an Upstox app
+
+1. Go to https://account.upstox.com/developer/apps and create a new app.
+2. Set its **Redirect URL** to your site's address plus `/auth/upstox/callback`, for example
+   `https://zonescope.example.com/auth/upstox/callback`. It must match exactly: same
+   `https`, no trailing slash.
+3. Note the app's **API key** and **API secret**.
+
+**Who can log in:** a standard Upstox app lets **only the account that created it** log in.
+To let everyone log in, Upstox has to approve a **multi-client (Business) app**: apply at
+https://upstox.com/uplink/business-trading-api/ or write to api@upstox.com. Upstox has
+asked applicants for their company name, what the product does and a demo link, and may
+require agreements and exchange approval. Until then the site works for you and shows
+everyone else the demo.
+
+### 2. Host it
+
+GitHub keeps the code, but it can't run Python, so the site needs a host that runs
+containers: Render, Railway, Fly.io, Google Cloud Run, or any small Linux server with
+Docker. The included `Dockerfile` works on all of them.
+
+1. Point the host at your GitHub repository; it builds the `Dockerfile`.
+2. Add these as **secret environment variables** on the host (never commit them):
+
+   | Variable | Value |
+   |---|---|
+   | `UPSTOX_API_KEY` | your app's API key |
+   | `UPSTOX_API_SECRET` | your app's API secret |
+   | `UPSTOX_REDIRECT_URI` | the exact redirect URL from step 1 |
+   | `SHARE_PASSWORD` | optional: asks every visitor for a password while you test |
+   | `MAX_USERS` | optional: live boards at once, default 10 |
+
+   The `Dockerfile` already sets `SITE_MODE=public`, `HOST=0.0.0.0` and `PORT=8010`
+   (most hosts override `PORT` themselves).
+3. Use an **always-on** instance. Free tiers that sleep when nobody visits stop the live
+   boards. The host provides HTTPS; Upstox login needs it.
+4. Open your address, click **Log in with Upstox**, and check that your live board loads
+   (about 2 minutes the first time each day).
+
+To try public mode on your own computer first: in `.env` set `SITE_MODE=public`, the
+three `UPSTOX_*` app values, and `UPSTOX_REDIRECT_URI=http://127.0.0.1:8010/auth/upstox/callback`
+(add the same URL to your Upstox app), then start ZoneScope.
+
+### How it keeps logins safe
+
+- A login made this way is a full Upstox session, not the read-only Analytics Token.
+  ZoneScope only ever sends read (GET) requests for market data, but treat the server
+  as sensitive.
+- Login tokens stay in the server's memory only: never written to disk, logged, or sent
+  to the browser. The browser gets a random session cookie (`HttpOnly`, `Secure`,
+  `SameSite=Lax`). A restart logs everyone out.
+- Login uses OAuth with a `state` check tied to the browser, so a forged login link is refused.
+- Pages are served with a strict Content Security Policy and can't be framed.
+- A board nobody has open for `IDLE_MINUTES` (default 20) stops polling Upstox and
+  restarts when its owner comes back. `MAX_USERS` caps live boards; past it, new
+  logins see "ZoneScope is full" and keep the demo.
+- Each person's quote polling and candle downloads count against **their own** Upstox
+  rate limits (Upstox applies limits per user).
+
+## Put it on GitHub
+
+`.gitignore` keeps `.env` (your token and keys), `.venv` and `.cache` out of git. Check
+before your first push:
+
+```bash
+git status --ignored
+```
+
+`.env` must be listed under "Ignored files". GitHub Actions runs the tests on every push
+(`.github/workflows/tests.yml`). The code is under the MIT licence (`LICENSE`).
+
+## Live data with Upstox (free)
+
+Needs an Upstox account. Upstox's data APIs are free, and the **Analytics Token** is
+read-only (it cannot place or change orders) and valid for a year, so there is no daily
+login.
+
+1. Go to https://account.upstox.com/developer/apps#analytics, open the **Analytics** tab,
+   click **Generate Token**, confirm, and copy the token with the copy icon.
+2. In ZoneScope, click **Connect Upstox** at the top, paste the token and click **Connect**.
+   ZoneScope checks it with Upstox, saves it in `.env` (readable only by your user) and
+   switches to live data without a restart. Later starts reconnect by themselves.
+
+On first start of the day it downloads Upstox's public instrument list (about 2 MB) and
+picks every stock with NSE futures, then loads daily candles, futures OI and today's
+5-minute candles at 5 requests/s. That takes about 2 minutes for ~218 stocks, and the board
+fills in as stocks load. Daily data is cached per session, so restarts are faster.
+While the market is open it polls quotes every 5 seconds and refreshes the exchange's
+5-minute candles after each close. Each Upstox API allows 2,000 calls per 30 minutes, and
+ZoneScope stays well under that.
+
+## Live data with Kite Connect (paid)
+
+0. Install the Kite package: `.venv/bin/pip install -r requirements-kite.txt`.
+1. Create an app at https://developers.kite.trade (Kite Connect is a paid subscription;
+   check the site for current pricing). Set the app's redirect URL to
+   `http://127.0.0.1:8010/auth/kite/callback`.
+2. `cp .env.example .env`, set `MARKET_MODE=kite`, `KITE_API_KEY` and `KITE_API_SECRET`.
+3. Run `.venv/bin/python -m app`, open the page and click **Log in to Kite**.
+   The access token is saved in `.cache/kite_token.json` (file mode 600) and expires
+   around 06:00 IST every day, so you log in once each morning.
+
+On first start it loads history for every stock at 2.5 requests/s (Kite allows 3/s):
+daily candles, today's 5-minute candles and the nearest future's OI, about 3 calls per
+stock, so roughly 4–5 minutes for ~210 stocks. The header shows `History n/N` and the board
+fills in as stocks load. Daily candles are cached per session in `.cache/daily/`.
+After that, KiteTicker (FULL mode) streams price, volume, VWAP and OI, and ticks build the
+5-minute bars. Outside market hours it shows the last session. If it is running at 09:15,
+it rolls the previous session into history and starts the new one with no new downloads.
+
+Keep it bound to `127.0.0.1`. Your Kite data is licensed for your own use. Serving it to
+other people, paid or not, needs an exchange data licence or an authorised data vendor.
+
+## How the board works
+
+| Stage | Rule |
+|---|---|
+| Stocks | Every underlying with an NFO stock future (index futures excluded). OI comes from the nearest future that doesn't expire today. |
+| ADR | Mean (high − low) / open over the last 50 sessions. Days above 3× the median are clipped. Measured per day, so splits don't distort it. |
+| Strength | `(price / open − 1) / ADR × efficiency`. Efficiency = net move ÷ distance travelled over 5-minute closes since 09:20 (1 = straight line, ~0 = chop). |
+| Side and rank | Positive strength is bullish, negative is bearish. `p` is the percentile against the whole board. Each side shows its top 20 (`BOARD_SIZE`). |
+| Break of structure | After the first 15 minutes, a 5-minute **close** beyond a confirmed swing high/low (2 bars each side) or beyond the opening range. |
+| Order block | The last opposite-colour candle at the turn before that break. The move must leave a fair-value gap or close at least one average 5-minute bar beyond the block. A slow drift doesn't count. |
+| Block life | Retests are counted. A 5-minute close through the far side breaks it. Earlier blocks stay on the chart where they happened. |
+| Levels | **Z** = middle of the block. **Stop** = just beyond the far side (0.06% buffer). **T1/T2** = next unbroken swing highs/lows, day high/low, previous-day high/low or opposing blocks. If none are in range they are projected from ADR and marked `*`. **L1–L3** (amber) = levels on the way back: unbroken swings, day open, unfilled gap, older blocks. |
+| R:R | `(T2 − Z) / (Z − Stop)`, mirrored for bearish setups. |
+| Picks | Top 3 per side (`PICKS`) that have an intact block, at most 2 per sector (`SECTOR_CAP`), excluding event risk (a fall ≥ 2.5 ADR, `EVENT_RISK_ADR`). The RULE chip says why a stock is or isn't picked. |
+| OI build-up | Price vs previous close × OI vs previous session: long build-up, short build-up, short covering, long unwinding. |
+| Alignment | Four checks: in the top 20, sector average on the same side, breadth on the same side, price on the right side of VWAP. |
+| Conviction | 0–99: 45% rank, 20% efficiency, 10% each for VWAP, OI build-up and sector, 5% breadth. |
+| Volume at price | Each 5-minute bar's volume spread over the prices it covered (24 bins). **POC** = busiest price; **value area** = the band around it holding 70% of volume. |
+| Buy share, delta | Estimated from candles: a bar's buying share is where it closed within its range (at the high = all buying). Delta = buying minus selling value, in ₹ crore. Not trade-by-trade data. |
+| Order-flow checks | Price vs VWAP, price vs POC, buy share, volume delta, order book (bid share of resting quantity, from Upstox or Kite quotes). Each leans bullish, bearish or flat; one the source can't supply is "unknown" and left out of the count. |
+| Setup score | 0–99: 50% conviction, 35% share of known checks agreeing with the side, 15% block quality (untested and within 1.5 ATR is best). |
+
+## Project layout
+
+```
+app/
+  engine.py        strength, swings, order blocks, levels, board (pure functions)
+  store.py         shared market state, runs the engine, builds snapshots
+  bars.py          5-minute bars from ticks, merged with downloaded history
+  market_time.py   IST session clock, 2026 NSE holidays
+  universe.py      sector map (unknown symbols show as Others)
+  feeds/demo.py    synthetic market
+  feeds/upstox.py  Upstox quotes + candles (read-only Analytics Token)
+  feeds/kite.py    Kite Connect history + KiteTicker
+  server.py        FastAPI: page, /api/snapshot, /api/stock/{sym}, /api/stream (SSE), logins
+  boards.py        one board per data source; on the website, one per logged-in person
+  upstox_login.py  Log in with Upstox (OAuth) for the website
+static/            index.html, css/app.css, js/app.js, js/funnel.js, js/chart.js (canvas chart, no dependencies)
+tools/             set_upstox_token.py, set_kite_keys.py (hidden-input helpers that write .env)
+start.command      double-click launcher for macOS (sets up .venv on first run)
+start.bat          double-click launcher for Windows
+Dockerfile         the website (SITE_MODE=public) for any container host
+tests/             engine rules, bar building, Upstox and Kite feeds against fake clients, API, website logins
+```
+
+## Tests
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+```
+
+Kite mode needs one more package: `.venv/bin/pip install -r requirements-kite.txt`.
+
+## Not built yet
+
+- Trading journal, saved settings per person, payments.
+- Holidays are hard-coded for 2026. Muhurat and other special sessions are not handled.
+- Prices are rounded to a 0.05 tick. NSE's price-band tick sizes are not modelled.
+- Sector labels come from a fixed map. New F&O entrants show as "Others" until added.
+
+ZoneScope is an analytics tool. Nothing it shows is investment advice. Trading in F&O
+carries a high risk of loss.

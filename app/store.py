@@ -1,0 +1,188 @@
+"""In-memory market state shared by a feed (writer) and the server (reader)."""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import date, datetime
+
+from . import engine
+from .bars import BarBuilder
+from .config import Settings
+from .market_time import IST, at, OPEN, session_open_epoch
+from .models import Bar, IndexState, Meta, Note, StockInput
+
+log = logging.getLogger("zonescope.store")
+
+
+@dataclass
+class StockState:
+    symbol: str
+    sector: str
+    builder: BarBuilder
+    token: int | None = None
+    fut_token: int | None = None
+    daily: list[Bar] = field(default_factory=list)
+    ltp: float | None = None
+    day_open: float | None = None
+    prev_close: float | None = None
+    prev_high: float | None = None
+    prev_low: float | None = None
+    vwap: float | None = None
+    oi: float | None = None
+    prev_oi: float | None = None
+    book_buy: float | None = None
+    book_sell: float | None = None
+
+    def to_input(self) -> StockInput:
+        p = self.builder.partial
+        return StockInput(
+            symbol=self.symbol, sector=self.sector, daily=list(self.daily),
+            bars=list(self.builder.closed), partial=p.copy() if p else None,
+            ltp=self.ltp, day_open=self.day_open, prev_close=self.prev_close,
+            prev_high=self.prev_high, prev_low=self.prev_low, vwap=self.vwap,
+            oi=self.oi, prev_oi=self.prev_oi, book_buy=self.book_buy, book_sell=self.book_sell,
+        )
+
+
+def bars_vwap(bars: list[Bar]) -> float | None:
+    vol = sum(b.v for b in bars)
+    if vol <= 0:
+        return None
+    return sum((b.h + b.l + b.c) / 3 * b.v for b in bars) / vol
+
+
+class Store:
+    def __init__(self, settings: Settings):
+        self.s = settings
+        self.lock = threading.RLock()
+        self.stocks: dict[str, StockState] = {}
+        self.index = IndexState()
+        self.meta = Meta()
+        self.session_date: date | None = None
+        self.session_open: int = 0
+        self.feed = None                       # set by the server
+        self.analyses: dict[str, engine.Analysis] = {}
+        self.snapshot: dict | None = None
+        self.version = 0
+        self._prev_ranks: dict = {}
+        self._last_ranks: dict = {}
+        self._rank_minute: int | None = None
+        self._board_cfg = engine.BoardSettings(settings.board_size, settings.picks, settings.sector_cap)
+
+    # ------------------------------------------------------------ writers (feeds)
+
+    def reset(self, session_date: date) -> None:
+        with self.lock:
+            self.stocks.clear()
+            self.index = IndexState()
+            self.session_date = session_date
+            self.session_open = session_open_epoch(session_date)
+            self.analyses = {}
+            self._prev_ranks, self._last_ranks, self._rank_minute = {}, {}, None
+
+    def new_stock(self, symbol: str, sector: str, **kw) -> StockState:
+        st = StockState(symbol, sector, BarBuilder(self.session_open), **kw)
+        with self.lock:
+            self.stocks[symbol] = st
+        return st
+
+    def set_note(self, text: str | None, login: bool = False) -> None:
+        with self.lock:
+            self.meta.notes = [Note(text, login)] if text else []
+
+    def set_loading(self, done: int, total: int) -> None:
+        with self.lock:
+            self.meta.loading_done, self.meta.loading_total = done, total
+
+    def roll_session(self, new_date: date) -> None:
+        """Turn the session on screen into history and start a fresh one (used at 09:15)."""
+        with self.lock:
+            old_open = self.session_open
+            self.session_date = new_date
+            self.session_open = session_open_epoch(new_date)
+            for st in self.stocks.values():
+                bars = st.builder.closed + ([st.builder.partial] if st.builder.partial else [])
+                if bars:
+                    day = Bar(old_open, bars[0].o, max(b.h for b in bars), min(b.l for b in bars),
+                              st.ltp or bars[-1].c, sum(b.v for b in bars))
+                    st.daily = (st.daily + [day])[-80:]
+                    st.prev_close, st.prev_high, st.prev_low = day.c, day.h, day.l
+                if st.oi:
+                    st.prev_oi = st.oi
+                st.builder = BarBuilder(self.session_open)
+                st.ltp = st.day_open = st.vwap = None
+                st.book_buy = st.book_sell = None
+            if self.index.ltp:
+                self.index.prev_close = self.index.ltp
+            self._prev_ranks, self._last_ranks, self._rank_minute = {}, {}, None
+
+    # ------------------------------------------------------------ readers (server)
+
+    def compute(self) -> dict:
+        feed = self.feed
+        if feed is not None:
+            feed.pump()
+        now: datetime = feed.now() if feed is not None else datetime.now(IST)
+        with self.lock:
+            inputs = [st.to_input() for st in self.stocks.values()]
+            session_open = self.session_open
+            session_date = self.session_date
+            index = self.index.as_dict()
+            meta = {
+                "loading": {"done": self.meta.loading_done, "total": self.meta.loading_total},
+                "notes": [{"text": n.text, "login": n.login} for n in self.meta.notes],
+            }
+
+        analyses = [engine.analyze(i, session_open, self.s.event_risk_adr, self.s.adr_lookback) for i in inputs]
+        minute = int(now.timestamp() // 60)
+        if minute != self._rank_minute:
+            self._prev_ranks = self._last_ranks
+            self._rank_minute = minute
+        board = engine.build_board(analyses, self._prev_ranks, self._board_cfg)
+        self._last_ranks = board.pop("ranks")
+
+        status = feed.status() if feed is not None else {}
+        snapshot = {
+            "site": self.s.site,
+            "mode": self.s.mode,
+            "status": status,
+            "asof": int(now.timestamp()),
+            "asof_label": now.astimezone(IST).strftime("%H:%M:%S"),
+            "session_date": session_date.isoformat() if session_date else None,
+            "warming_up": session_open > 0 and now.timestamp() < session_open + 300 and status.get("live", False),
+            "index": index,
+            "settings": {"board_size": self.s.board_size, "picks": self.s.picks, "sector_cap": self.s.sector_cap},
+            **meta,
+            **board,
+        }
+        with self.lock:
+            self.analyses = {a.symbol: a for a in analyses}
+            self.snapshot = snapshot
+            self.version += 1
+        return snapshot
+
+    def detail(self, symbol: str) -> dict | None:
+        with self.lock:
+            a = self.analyses.get(symbol)
+            session_open = self.session_open
+        if a is None:
+            return None
+        return engine.detail(a, session_open)
+
+    def funnel(self, sort: str = "score", sector: str | None = None) -> dict:
+        if not self.analyses:
+            self.compute()
+        with self.lock:
+            analyses = list(self.analyses.values())
+            session_open = self.session_open
+            asof = self.snapshot["asof"] if self.snapshot else None
+        out = engine.funnel(analyses, sort, sector, self.s.board_size)
+        out["t0"] = session_open
+        out["asof"] = asof
+        return out
+
+    def symbols(self) -> list[str]:
+        with self.lock:
+            return sorted(self.stocks)

@@ -1,0 +1,16 @@
+# Secrets: your tokens and keys live here. Never commit it.
+.env
+.env.*
+!.env.example
+
+# Local state
+.venv/
+.cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.zip
+
+# Local tool settings (absolute paths on this computer)
+.claude/

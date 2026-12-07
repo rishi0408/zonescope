@@ -1,0 +1,13 @@
+.env
+.venv
+.cache
+.git
+.github
+.pytest_cache
+__pycache__
+*.pyc
+tests
+tools
+*.zip
+start.command
+start.bat
